@@ -1,0 +1,321 @@
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
+
+# SETUP
+OUTPUT_DIR="temp"
+
+##############################################
+# 组装成功标签
+##############################################
+SUCCESS_LABELS="r25:success"
+
+if [[ -n "${SUCCESS_ADDITIONAL_LABELS:-}" ]]; then
+  # 1) 把 "逗号前后出现的空白" 统一删掉，再去掉头尾空白
+  _trimmed=$(echo "${SUCCESS_ADDITIONAL_LABELS}" |
+    sed -E 's/[[:space:]]*,[[:space:]]*/,/g' |
+    sed -E 's/^[[:space:]]+|[[:space:]]+$//g')
+
+  # 2) 过滤掉因输入形如 ",foo,," 产生的空标签
+  IFS=',' read -r -a _parts <<<"${_trimmed}"
+  _cleaned=()
+  for p in "${_parts[@]}"; do
+    [[ -n "$p" ]] && _cleaned+=("$p") # 忽略空串
+  done
+
+  # 3) 追加到 LABELS
+  if ((${#_cleaned[@]})); then
+    SUCCESS_LABELS+=","$(
+      IFS=','
+      echo "${_cleaned[*]}"
+    )
+  fi
+fi
+
+########################################
+# defer-like 收尾：统一失败处理
+########################################
+cleanup() {
+  local status=$? # 捕获最后一次命令的退出码
+  set +e          # 关闭 -e，避免 cocli 失败递归触发
+
+  if [[ "${status}" -ne 0 ]]; then
+    echo "⚠️  脚本异常退出（exit code=${status}），给记录打失败标签..."
+    cocli record update "$COS_RECORDID" --append-labels r25:failed || true
+  fi
+
+  # 无论成功或失败都清理临时目录
+  rm -rf "$OUTPUT_DIR"
+}
+trap cleanup EXIT
+trap 'echo "❌ 发生错误，行号: $LINENO";' ERR # 可选：行号提示
+
+##################################
+# 初始化 cocli 客户端（如果环境变量存在）
+if [[ -n "${COS_PROJECTID:-}" && -n "${COS_TOKEN:-}" ]]; then
+  echo "========== 初始化 cocli 客户端 =========="
+  if cocli login set -p "$COS_PROJECTID" -t "$COS_TOKEN"; then
+    echo "✅ cocli 初始化成功"
+  else
+    echo "⚠️ cocli 初始化失败，但继续执行（某些功能可能不可用）"
+  fi
+  echo ""
+fi
+
+##################################
+# Step 0: 判断当前记录有无执行过转换
+echo "========== Step 0: 获取 记录 数据 =========="
+echo "当前记录ID: $COS_RECORDID"
+echo "项目ID: $COS_PROJECTID"
+
+# 检查是否已成功转换
+HAS_RLDS_SUCCESS=$(cocli record describe "$COS_RECORDID" -o json | jq -r '.labels[]?.display_name' | grep -w rlds_success || true)
+if [[ -n "$HAS_RLDS_SUCCESS" ]]; then
+  echo "✅ 当前记录已存在 rlds_success 标签，跳过转换"
+  echo "💡 如需重新转换，请先删除 rlds_success 标签"
+  echo "💡 转换结果保存在: /cos/outputs/"
+  exit 0
+fi
+
+# Step 1: 获取当前记录的 metadata.json 文件
+echo "========== Step 1: 获取 Metadata 数据 =========="
+echo "当前记录ID: $COS_RECORDID"
+echo "文件存储路径: $COS_FILE_VOLUME"
+echo "项目ID: $COS_PROJECTID"
+echo ""
+
+# metadata.json 保存路径
+METADATA_JSON="$COS_FILE_VOLUME/metadata.json"
+
+# 获取 metadata.json（每次都重新下载，避免批量处理时混淆）
+echo "正在获取记录$COS_RECORDID的 metadata 数据..."
+if curl --location --request GET "https://openapi.coscene.cn/dataplatform/v1alpha1/projects/$COS_PROJECTID/records/$COS_RECORDID" \
+  --header "Authorization: Bearer ${COS_TOKEN}" \
+  --header 'Accept: */*' \
+  --header 'Host: openapi.coscene.cn' \
+  --header 'Connection: keep-alive' | jq 'if .customFieldValues == null then {} else .customFieldValues | map({(.property.name): .text.value}) | add end' > "$METADATA_JSON"; then
+  echo "✅ Metadata 数据已成功保存到: $METADATA_JSON"
+  # 显示 metadata 内容（可选）
+  if [[ -s "$METADATA_JSON" ]]; then
+    echo "📊 Metadata 内容:"
+    jq '.' "$METADATA_JSON" 2>/dev/null || echo "  (无法解析 JSON)"
+  else
+    echo "⚠️ metadata.json 为空"
+  fi
+else
+  echo "❌ 获取 metadata 数据失败，创建空 metadata.json"
+  echo '{}' > "$METADATA_JSON"
+  echo "已生成空 metadata.json，继续执行后续步骤"
+fi
+echo ""
+
+# Step 2: 执行 ROSbag 到 Open-X RLDS 转换
+echo "========== Step 2: ROSbag 转换处理 =========="
+echo "转换脚本: tools/rosbag_to_openx.py"
+echo "输入目录: /cos/files"
+echo "输出目录: /cos/outputs"
+echo ""
+
+# 查找 rosbag 文件（在 /cos/files 下）
+BAG_DIR="/cos/files"
+ROSBAG_FILES=$(find "${BAG_DIR}" -name "*.bag" 2>/dev/null)
+ROSBAG_COUNT=$(echo "${ROSBAG_FILES}" | grep -v "^$" | wc -l)
+if [[ $ROSBAG_COUNT -eq 0 ]]; then
+  echo "❌ 未在 /cos/files 下找到 .bag 文件"
+  exit 1
+fi
+
+# 获取第一个 bag 文件
+ROSBAG_FILE=$(echo "${ROSBAG_FILES}" | head -n1)
+echo "✅ 找到 rosbag 文件: $ROSBAG_FILE"
+echo "📊 发现 $ROSBAG_COUNT 个 rosbag 文件"
+
+# 提取 bag 文件名（不含路径和 .bag 后缀）
+BAG_BASENAME=$(basename "$ROSBAG_FILE" .bag)
+echo "📝 Bag 文件名: $BAG_BASENAME"
+echo ""
+
+echo "开始执行 ROSbag 转换..."
+START_TIME=$(date +%s)
+
+# 创建输出目录
+OUTPUT_ROOT="/cos/outputs"
+mkdir -p "$OUTPUT_ROOT"
+
+# 使用数组构建参数（更安全的方法）
+# 检测脚本运行位置，自动调整路径
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "$SCRIPT_DIR" == "/app" ]]; then
+  # 在镜像中运行，使用 /app/tools/
+  ROSBAG_TO_OPENX_SCRIPT="/app/tools/rosbag_to_openx.py"
+else
+  # 在挂载模式下运行，使用相对路径
+  ROSBAG_TO_OPENX_SCRIPT="tools/rosbag_to_openx.py"
+fi
+
+ARGS=(
+  "python3" "$ROSBAG_TO_OPENX_SCRIPT"
+  "--bag" "$ROSBAG_FILE"
+  "--output_root" "$OUTPUT_ROOT"
+)
+
+# 添加 sidecar metadata（优先使用 metadata.json，否则使用与 bag 同名的 .json）
+SIDECAR_JSON=""
+if [[ -f "$METADATA_JSON" ]]; then
+  SIDECAR_JSON="$METADATA_JSON"
+  echo "✅ 使用 metadata.json 作为 sidecar metadata"
+elif [[ -f "$BAG_DIR/${BAG_BASENAME}.json" ]]; then
+  SIDECAR_JSON="$BAG_DIR/${BAG_BASENAME}.json"
+  echo "✅ 使用与 bag 同名的 JSON 文件: $SIDECAR_JSON"
+fi
+
+if [[ -n "$SIDECAR_JSON" ]]; then
+  ARGS+=("--sidecar" "$SIDECAR_JSON")
+  # 添加 --clip_to_marks 参数（注意：下划线，不是连字符）
+  ARGS+=("--clip_to_marks")
+  echo "✅ 启用 --clip_to_marks 参数"
+else
+  echo "⚠️ 未找到 sidecar JSON 文件，将不使用 --clip_to_marks"
+fi
+
+# 添加 URDF 路径（如果存在，会在 /cos/files 下查找）
+if [[ -n "${URDF_PATH:-}" ]]; then
+  ARGS+=("--urdf" "$URDF_PATH")
+  echo "✅ 设置 URDF 路径: $URDF_PATH"
+elif [[ -f "$BAG_DIR/biped_s49/urdf/biped_s49.urdf" ]]; then
+  ARGS+=("--urdf" "$BAG_DIR/biped_s49/urdf/biped_s49.urdf")
+  echo "✅ 使用默认 URDF 路径: $BAG_DIR/biped_s49/urdf/biped_s49.urdf"
+else
+  # 尝试在 /cos/files 下查找 URDF
+  URDF_FILE=$(find "$BAG_DIR" -name "*.urdf" -type f 2>/dev/null | head -n1)
+  if [[ -n "$URDF_FILE" ]]; then
+    ARGS+=("--urdf" "$URDF_FILE")
+    echo "✅ 找到 URDF 文件: $URDF_FILE"
+  else
+    echo "⚠️ 未找到 URDF 文件，TCP 位姿将使用 TF 或设置为零"
+  fi
+fi
+
+# 添加转换相关的可选参数（使用环境变量或默认值）
+# timeline
+TIMELINE="${timeline:-camera}"
+ARGS+=("--timeline" "$TIMELINE")
+echo "✅ 设置 --timeline $TIMELINE"
+
+# eef_type
+EEF_TYPE="${eef_type:-auto}"
+ARGS+=("--eef" "$EEF_TYPE")
+echo "✅ 设置 --eef $EEF_TYPE"
+
+# compress
+COMPRESS="${compress:-none}"
+ARGS+=("--compress" "$COMPRESS")
+echo "✅ 设置 --compress $COMPRESS"
+
+# dataset_name
+DATASET_NAME="${dataset_name:-delivery_openx}"
+ARGS+=("--dataset_name" "$DATASET_NAME")
+echo "✅ 设置 --dataset_name $DATASET_NAME"
+
+# split
+SPLIT="${split:-train}"
+ARGS+=("--split" "$SPLIT")
+echo "✅ 设置 --split $SPLIT"
+
+# 相机相关参数（使用环境变量或默认值）
+# main_rgb_topic
+MAIN_RGB_TOPIC="${main_rgb_topic:-/cam_h/color/image_raw/compressed}"
+ARGS+=("--main_rgb_topic" "$MAIN_RGB_TOPIC")
+echo "✅ 设置 --main_rgb_topic $MAIN_RGB_TOPIC"
+
+# rgb_topics
+RGB_TOPICS="${rgb_topics:-/cam_h/color/image_raw/compressed,/cam_l/color/image_raw/compressed,/cam_r/color/image_raw/compressed}"
+ARGS+=("--rgb_topics" "$RGB_TOPICS")
+echo "✅ 设置 --rgb_topics $RGB_TOPICS"
+
+# depth_topics
+DEPTH_TOPICS="${depth_topics:-/cam_h/depth/image_raw/compressed,/cam_l/depth/image_rect_raw/compressed,/cam_r/depth/image_rect_raw/compressed}"
+ARGS+=("--depth_topics" "$DEPTH_TOPICS")
+echo "✅ 设置 --depth_topics $DEPTH_TOPICS"
+
+# camera_info_topics
+CAMERA_INFO_TOPICS="${camera_info_topics:-/cam_h/color/camera_info,/cam_l/color/camera_info,/cam_r/color/camera_info}"
+ARGS+=("--camera_info_topics" "$CAMERA_INFO_TOPICS")
+echo "✅ 设置 --camera_info_topics $CAMERA_INFO_TOPICS"
+
+# camera_link_hints
+CAMERA_LINK_HINTS="${camera_link_hints:-head:camera_head_optical_link,left:camera_left_optical_link,right:camera_right_optical_link}"
+ARGS+=("--camera_link_hints" "$CAMERA_LINK_HINTS")
+echo "✅ 设置 --camera_link_hints $CAMERA_LINK_HINTS"
+
+# TCP frame 参数（如果环境变量存在则传递）
+# 注意：--tf_topic 和 --base_frame 在 rosbag_to_openx.py 中已有默认值，不需要显式传递
+if [[ -n "${TCP_FRAME_LEFT:-}" ]]; then
+  ARGS+=("--tcp_frame_left" "$TCP_FRAME_LEFT")
+  echo "✅ 设置 --tcp_frame_left $TCP_FRAME_LEFT"
+fi
+
+if [[ -n "${TCP_FRAME_RIGHT:-}" ]]; then
+  ARGS+=("--tcp_frame_right" "$TCP_FRAME_RIGHT")
+  echo "✅ 设置 --tcp_frame_right $TCP_FRAME_RIGHT"
+fi
+
+# 显示最终执行的命令（用于调试）
+echo "📝 执行命令: ${ARGS[*]}"
+echo ""
+
+# 执行命令
+if timeout 36000 "${ARGS[@]}"; then
+
+  END_TIME=$(date +%s)
+  DURATION=$((END_TIME - START_TIME))
+  echo ""
+  echo "✅ ROSbag 转换成功完成！"
+  echo "⏱️  转换耗时: ${DURATION} 秒"
+
+  # 新脚本输出到 OUTPUT_ROOT/<bag_basename>/
+  FINAL_OUTPUT_DIR="$OUTPUT_ROOT/$BAG_BASENAME"
+  
+  # 显示输出文件统计
+  if [[ -d "$FINAL_OUTPUT_DIR" ]]; then
+    OUTPUT_SIZE=$(du -sh "$FINAL_OUTPUT_DIR" | cut -f1)
+    OUTPUT_FILES=$(find "$FINAL_OUTPUT_DIR" -type f | wc -l)
+    echo "📊 输出文件大小: $OUTPUT_SIZE"
+    echo "📊 输出文件数量: $OUTPUT_FILES 个"
+    echo "📂 输出目录: $FINAL_OUTPUT_DIR"
+  else
+    echo "⚠️ 输出目录不存在: $FINAL_OUTPUT_DIR"
+    FINAL_OUTPUT_DIR="$OUTPUT_ROOT"
+  fi
+
+else
+  echo "❌ ROSbag 转换失败"
+  exit 1
+fi
+echo ""
+
+# Step 3: 显示转换结果信息
+echo "========== Step 3: 转换结果 =========="
+echo "✅ 转换完成，结果已保存在: $FINAL_OUTPUT_DIR"
+echo "📂 输出目录: $FINAL_OUTPUT_DIR"
+echo "💡 文件直接保留在 /cos/outputs 目录下，后续可由同事修改"
+
+# Step 4: 给当前记录打 rlds_success 标签
+echo "========== Step 4: 打标签 =========="
+echo "为当前记录 $COS_RECORDID 添加标签 rlds_success ..."
+if cocli record update "$COS_RECORDID" --append-labels rlds_success; then
+  echo "✅ 已成功添加标签 rlds_success"
+else
+  echo "❌ 添加标签失败"
+  exit 1
+fi
+
+# Step 5: 跳过上传（文件保留在 /cos/outputs 目录下）
+echo "========== Step 5: 跳过上传 =========="
+echo "💡 转换结果已保存在: $FINAL_OUTPUT_DIR"
+echo "💡 如需上传到 CoScene，请后续手动处理"
+
+echo "🎉 所有处理完成！"
+
+exit 0
+

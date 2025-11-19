@@ -1,0 +1,255 @@
+{
+  "dataset_name": "delivery",
+  "split": "train",
+  "bag_path": "/home/chenliao/Desktop/sample/DFK_02_P4-197_20250712_114443/DFK_02_P4-197_20250712_114443.bag",
+  "episode_id": "DFK_02_P4-197_20250712_114443",
+  "timeline": "camera",
+  "main_rgb_topic": "/cam_h/color/image_raw/compressed",
+  "num_steps": 383,
+  "rgb_topics": [
+    "/cam_h/color/image_raw/compressed",
+    "/cam_l/color/image_raw/compressed",
+    "/cam_r/color/image_raw/compressed"
+  ],
+  "depth_topics": [
+    "/cam_h/depth/image_raw/compressedDepth",
+    "/cam_l/depth/image_rect_raw/compressedDepth",
+    "/cam_r/depth/image_rect_raw/compressedDepth"
+  ],
+  "joint_cmd_topic": "/joint_cmd",
+  "eef_type": "dexhand",
+  "eef_dim": 12,
+  "eef_topics": {
+    "cmd": "/control_robot_hand_position",
+    "state": "/dexhand/state"
+  },
+  "num_shards": 1,
+  "shards": [
+    "/home/chenliao/Desktop/sample/DFK_02_P4-197_20250712_114443/delivery-train.tfrecord-00000-of-00001"
+  ],
+  "compress": "none",
+  "shard_bytes": 268435456,
+  "sidecar_meta_path": "/home/chenliao/Desktop/sample/DFK_02_P4-197_20250712_114443/DFK_02_P4-197_20250712_114443.json",
+  "sidecar_meta": {
+    "primarySceneCode": "default_level_one_scene", 
+    "secondarySceneCode": "hotel services",
+    "tertiarySceneCode": "front desk",
+    "taskGroupCode": "deliver_room_card",
+    "taskCode": "DFK_02",
+    "deviceSn": "P4-197",
+    "taskPrompt": "",
+    "globalInstruction":"Take out the room card from the yellow box on the table in front of you,hand the room card to the person in front of you.",
+    "marks": [
+      {
+        "taskId": "1943848465884909568",
+        "markStart": "2025-07-12 11:44:43.394",
+        "markEnd": "2025-07-12 11:44:51.387",
+        "duration": 8.01,
+        "startPosition": 0.0016418241121566573,
+        "endPosition": 0.6294784366213891,
+        "skillAtomic": "pick", 
+        "enSkillDetail": "pick room card from yellow box on the table",
+        "markType": "step"
+      },
+      {
+        "taskId": "1943848465884909568",
+        "markStart": "2025-07-12 11:44:51.404",
+        "markEnd": "2025-07-12 11:44:56.131",
+        "duration": 4.727,
+        "startPosition": 0.6294784366213891,
+        "endPosition": 1.0,
+        "skillAtomic": "give",
+        
+        "enSkillDetail": "hand the room card to the person in front of you",
+        "markType": "step"
+      }
+    ]
+  },
+  "marks_by_step": [
+    {
+      "step_start": 1,
+      "step_end": 240,
+      "skill": "pick",
+      
+      "detail_en": "pick room card from yellow box on the table",
+      "duration_s": 8.01,
+      "raw": {
+        "taskId": "1943848465884909568",
+        "markStart": "2025-07-12 11:44:43.394",
+        "markEnd": "2025-07-12 11:44:51.387",
+        "duration": 8.01,
+        "startPosition": 0.0016418241121566573,
+        "endPosition": 0.6294784366213891,
+        "skillAtomic": "pick",
+     
+        "enSkillDetail": "pick room card from yellow box on the table",
+        "markType": "step"
+      }
+    },
+    {
+      "step_start": 240,
+      "step_end": 382,
+      "skill": "give",
+      
+      "detail_en": "hand the room card to the person in front of you",
+      "duration_s": 4.727,
+      "raw": {
+        "taskId": "1943848465884909568",
+        "markStart": "2025-07-12 11:44:51.404",
+        "markEnd": "2025-07-12 11:44:56.131",
+        "duration": 4.727,
+        "startPosition": 0.6294784366213891,
+        "endPosition": 1.0,
+        "skillAtomic": "give",
+        "enSkillDetail": "hand the room card to the person in front of you",
+        "markType": "step"
+      }
+    }
+  ],
+  "camera_info": {
+    "head": {
+      "width": 848,
+      "height": 480,
+      "K": [
+        405.7166442871094,
+        0.0,
+        416.59063720703125,
+        0.0,
+        405.7503662109375,
+        238.9896697998047,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "D": [
+        -0.03357342630624771,
+        0.03695474937558174,
+        -2.982467776746489e-05,
+        0.00013955420581623912,
+        -0.013085120357573032,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "R": [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "P": [
+        405.7166442871094,
+        0.0,
+        416.59063720703125,
+        0.0,
+        0.0,
+        405.7503662109375,
+        238.9896697998047,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    "left": {
+      "width": 848,
+      "height": 480,
+      "K": [
+        434.9099426269531,
+        0.0,
+        430.53350830078125,
+        0.0,
+        434.42236328125,
+        244.60818481445312,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "D": [
+        -0.05324169620871544,
+        0.05968644842505455,
+        0.00025212595937773585,
+        0.00031476974254474044,
+        -0.019767649471759796
+      ],
+      "R": [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "P": [
+        434.9099426269531,
+        0.0,
+        430.53350830078125,
+        0.0,
+        0.0,
+        434.42236328125,
+        244.60818481445312,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0
+      ]
+    },
+    "right": {
+      "width": 848,
+      "height": 480,
+      "K": [
+        433.5389404296875,
+        0.0,
+        427.30047607421875,
+        0.0,
+        432.9653015136719,
+        239.4662628173828,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "D": [
+        -0.055067937821149826,
+        0.06180571764707565,
+        -0.0003126438532490283,
+        0.00044962557149119675,
+        -0.020412052050232887
+      ],
+      "R": [
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ],
+      "P": [
+        433.5389404296875,
+        0.0,
+        427.30047607421875,
+        0.0,
+        0.0,
+        432.9653015136719,
+        239.4662628173828,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0
+      ]
+    }
+  }
+}

@@ -1,0 +1,743 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""TFDS adapter for the Open-X delivery dataset."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Dict, List, Tuple
+
+import numpy as np
+import tensorflow as tf
+import tensorflow_datasets as tfds
+
+
+MAX_AUX_STREAMS = 8
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+DATASET_DESCRIPTION = """
+Delivery robot demonstrations captured as ROS1 bags and exported to the Open-X RLDS
+schema. Each episode comes from a single bag recording with the following mappings:
+
+  • observation/image_primary.*  →  /cam_h/color/image_raw/compressed (head RGB stream)
+  • observation/image_aux_*.*    →  remaining RGB or depth topics (e.g. /cam_l, /cam_r)
+  • observation/state/joint_*    →  /sensors_data_raw.joint_data.{joint_q,v,tau}
+  • observation/state/eef_*      →  /dexhand/state or /leju_claw_state
+  • action/agent/joint_*         →  /joint_cmd.{joint_q,v,tau}
+  • action/agent/eef_*           →  /control_robot_hand_position or /leju_claw_command
+  • timestamps                   →  ROS message stamp aligned to the main camera timeline
+
+All numeric tensors retain their original units from the robot firmware (radians / rad·s⁻¹ /
+Newton-meters). End-effector vectors are padded/truncated to 12 dims to align with Open-X.
+""".strip()
+
+DATASET_DOC = """
+Key fields
+==========
+
+Observation
+-----------
+- image_primary/image: tfds.features.Image storing the head RGB stream.
+- image_aux_k/image: additional RGB/Depth views (see `camera`/`topic`).
+- state/joint_position|velocity|torque: 28-DoF proprioception from /sensors_data_raw.
+- state/eef_*: 12-D end-effector state (dexhand) or padded claw state.
+- timestamp: int64 nanoseconds aligned to the primary camera.
+- subtask_language_instruction: step-level language hint from sidecar marks.
+
+Action
+------
+- agent/joint_position|velocity|torque: commands from /joint_cmd.
+- agent/eef_position|velocity: end-effector commands (dexhand or claw).
+
+Episode metadata
+----------------
+- camera_intrinsics_json / camera_extrinsics_json: per-camera parameters.
+- camera_info_json: serialized ROS CameraInfo.
+- sidecar_json: raw sidecar payload (prompts, marks, metadata).
+
+Note: global_language_instruction is stored in each step's observation/natural_language_instruction field.
+""".strip()
+
+
+def _image_branch(
+    name: str,
+    *,
+    dtype: tf.dtypes.DType,
+    channels: int,
+) -> tfds.features.FeaturesDict:
+    """Construct a TFDS image branch with explicit dtype/channel config."""
+    shape = (None, None, channels)
+    return tfds.features.FeaturesDict({
+        "image": tfds.features.Image(
+            encoding_format=None,
+            dtype=dtype,
+            shape=shape,
+            doc=f"Decoded frame for {name} stored as tfds.features.Image ({dtype.name}, {channels} channel(s)).",
+        ),
+        "bit_depth": tfds.features.Tensor(
+            shape=(),
+            dtype=tf.int32,
+            doc=f"Bit depth inferred from the encoded data for {name}.",
+        ),
+        "format": tfds.features.Text(
+            doc=f"Original encoding format reported by ROS for {name} (jpeg/png/etc)."
+        ),
+        "camera": tfds.features.Text(
+            doc=f"Logical camera label (head/left/right/etc.) associated with {name}."
+        ),
+        "topic": tfds.features.Text(
+            doc=f"ROS topic captured into {name}."
+        ),
+        "stream_type": tfds.features.Text(
+            doc=f"Modality for {name}, e.g. 'rgb' or 'depth'."
+        ),
+    })
+
+
+def _strip_png_padding(data: bytes) -> Tuple[bytes, int]:
+    """Remove any leading padding before the PNG signature."""
+    if not data:
+        return data, 0
+    idx = data.find(PNG_SIGNATURE)
+    if idx > 0:
+        return data[idx:], idx
+    return data, 0
+
+
+def _infer_png_bit_depth(data: bytes) -> int:
+    """Return the bit depth declared in the PNG IHDR chunk."""
+    if not data or len(data) < 24:
+        return 8
+    if data[:8] != PNG_SIGNATURE:
+        return 8
+    ihdr_start = 8
+    if len(data) < ihdr_start + 25:
+        return 8
+    ihdr_data = data[ihdr_start + 8:ihdr_start + 21]
+    if len(ihdr_data) != 13:
+        return 8
+    return int(ihdr_data[8])
+
+
+class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
+    """TFDS builder for delivery_openx RLDS dataset."""
+
+    VERSION = tfds.core.Version("1.0.0")
+    RELEASE_NOTES = {
+        "1.0.0": "Initial release of delivery_openx dataset."
+    }
+
+    def __init__(self, **kwargs):
+        self._source_dir = kwargs.pop("source_dir", None)
+        self._meta: Dict = {}
+        self._shards: List[str] = []
+        self._load_source_metadata()
+        super().__init__(**kwargs)
+        self._update_metadata_cache()
+
+    def _load_source_metadata(self):
+        if not self._source_dir:
+            return
+        meta_path = Path(self._source_dir) / "rlds_metadata.json"
+        if meta_path.exists():
+            try:
+                with open(meta_path, "r", encoding="utf-8") as f:
+                    self._meta = json.load(f)
+            except Exception:
+                self._meta = {}
+        # Don't call _update_metadata_cache() here - it will be called after super().__init__()
+
+    def _update_metadata_cache(self):
+        if not hasattr(self, "info") or self.info is None:
+            return
+        meta = self._meta or {}
+        self.info.metadata["camera_info"] = meta.get("camera_info", {})
+        self.info.metadata["marks_by_step"] = meta.get("marks_by_step", [])
+        self.info.metadata["sidecar"] = meta.get("sidecar_meta", {})
+
+    def _camera_slot_specs(self) -> Tuple[Dict[str, str], List[Dict[str, str]]]:
+        """Return primary and auxiliary camera stream specs inferred from metadata."""
+        main_topic = self._meta.get("main_rgb_topic") or ""
+        rgb_topics = self._meta.get("rgb_topics", [])
+        depth_topics = self._meta.get("depth_topics", [])
+        specs: List[Dict[str, str]] = []
+        for topic in rgb_topics:
+            role = "primary" if topic == main_topic else "aux"
+            specs.append({"topic": topic, "kind": "rgb", "role": role})
+        for topic in depth_topics:
+            specs.append({"topic": topic, "kind": "depth", "role": "aux"})
+        primary = next((s for s in specs if s["role"] == "primary"), {"topic": main_topic, "kind": "rgb", "role": "primary"})
+        aux = [s for s in specs if s["role"] == "aux"]
+        return primary, aux
+
+    def _info(self) -> tfds.core.DatasetInfo:
+        # Get joint names from metadata to generate dynamic doc strings
+        joint_names = self._meta.get("joint_names", [])
+        # Use actual tensor shape (28) instead of joint_names length
+        # The tensor shape is fixed at 28, even if joint_names has more entries
+        num_joints = 28  # Fixed tensor shape
+        
+        # Get EEF info from metadata
+        eef_type = self._meta.get("eef_type", "unknown")
+        eef_dim = self._meta.get("eef_dim", 12)
+        
+        # Generate joint structure description based on actual tensor shape
+        # Note: Only first 28 joints from joint_names are used in the tensor
+        if joint_names and len(joint_names) >= num_joints:
+            # Use first num_joints joints for description
+            used_joint_names = joint_names[:num_joints]
+            # Try to identify structure (e.g., left/right arms, legs)
+            left_joints = [name for name in used_joint_names if 'left' in name.lower() or name.startswith('l_') or '_l' in name.lower()]
+            right_joints = [name for name in used_joint_names if 'right' in name.lower() or name.startswith('r_') or '_r' in name.lower()]
+            leg_joints = [name for name in used_joint_names if 'leg' in name.lower()]
+            arm_joints = [name for name in used_joint_names if 'arm' in name.lower() or 'zarm' in name.lower()]
+            
+            # Build description based on actual structure
+            parts = []
+            if leg_joints:
+                parts.append(f"{len(leg_joints)} leg joints")
+            if arm_joints:
+                parts.append(f"{len(arm_joints)} arm joints")
+            if left_joints and not right_joints:
+                parts.append(f"{len(left_joints)} left-side hand joints")
+            elif right_joints and not left_joints:
+                parts.append(f"{len(right_joints)} right-side hand joints")
+            elif left_joints and right_joints:
+                parts.append(f"{len(left_joints)} left-side and {len(right_joints)} right-side hand joints")
+            
+            structure_summary = ", ".join(parts) if parts else "mixed joints"
+            
+            joint_structure_desc = (
+                f"Structure: {num_joints}-DoF joint values. "
+                f"Order: {structure_summary}. "
+                f"First few joints: {', '.join(used_joint_names[:5])}... "
+                f"(see episode_metadata/joint_names_json for full list of {len(joint_names)} total joints, "
+                f"but only first {num_joints} are used in this tensor)."
+            )
+        elif joint_names:
+            # Fewer joint names than tensor size
+            joint_structure_desc = (
+                f"Structure: {num_joints}-DoF joint values. "
+                f"Available joint names: {', '.join(joint_names[:5])}... "
+                f"(see episode_metadata/joint_names_json for full list of {len(joint_names)} joints)."
+            )
+        else:
+            joint_structure_desc = (
+                f"Structure: {num_joints}-DoF joint values. "
+                f"Joint order: Not provided. See episode_metadata/joint_names_json if available."
+            )
+        
+        # Generate EEF structure description from metadata
+        if eef_type == "dexhand":
+            eef_obs_desc = (
+                f"End-effector state from /dexhand/state. "
+                f"Structure: 12-D hand joint positions/angles (observation) or velocities (rad/s) or torques/efforts (N·m). "
+                f"All 12 dimensions are used (no padding). "
+                f"Source topic: /dexhand/state."
+            )
+            eef_action_desc = (
+                f"End-effector command from /control_robot_hand_position. "
+                f"Structure: 12-D hand joint position commands. "
+                f"Velocity command is always zeros (not actively commanded for dexhand). "
+                f"Source topic: /control_robot_hand_position."
+            )
+        elif eef_type == "leju_claw":
+            eef_obs_desc = (
+                f"End-effector state from /leju_claw_state. "
+                f"Structure: {eef_dim}-D claw state (position/velocity/effort) padded to 12 dims. "
+                f"First {eef_dim} dims contain actual values, remaining {12 - eef_dim} dims are zeros. "
+                f"Source topic: /leju_claw_state."
+            )
+            eef_action_desc = (
+                f"End-effector command from /leju_claw_command. "
+                f"Structure: {eef_dim}-D claw position/velocity command padded to 12 dims. "
+                f"First {eef_dim} dims contain actual values, remaining {12 - eef_dim} dims are zeros. "
+                f"Source topic: /leju_claw_command."
+            )
+        else:
+            eef_obs_desc = (
+                f"End-effector state. Structure: Padded to 12 dims for Open-X compatibility. "
+                f"Actual dimension: {eef_dim} (see episode_metadata/eef_dim)."
+            )
+            eef_action_desc = (
+                f"End-effector command. Structure: Padded to 12 dims for Open-X compatibility. "
+                f"Actual dimension: {eef_dim} (see episode_metadata/eef_dim)."
+            )
+        
+        primary_spec, aux_specs = self._camera_slot_specs()
+
+        def _branch_config(kind: str) -> Tuple[tf.dtypes.DType, int]:
+            if (kind or "").lower() == "depth":
+                return tf.uint16, 1
+            return tf.uint8, 3
+
+        prim_dtype, prim_channels = _branch_config(primary_spec.get("kind", "rgb"))
+        num_aux = int(self._meta.get("num_aux_streams", len(aux_specs)))
+        num_aux = max(0, min(num_aux, len(aux_specs), MAX_AUX_STREAMS))
+        observation_images = {
+            "image_primary": _image_branch(
+                f"image_primary ({primary_spec.get('topic', self._meta.get('main_rgb_topic', 'unknown'))})",
+                dtype=prim_dtype,
+                channels=prim_channels,
+            ),
+        }
+        for i in range(1, num_aux + 1):
+            spec = aux_specs[i - 1]
+            aux_dtype, aux_channels = _branch_config(spec.get("kind", "rgb"))
+            observation_images[f"image_aux_{i}"] = _image_branch(
+                f"image_aux_{i} ({spec.get('topic', 'auxiliary camera stream')})",
+                dtype=aux_dtype,
+                channels=aux_channels,
+            )
+
+        observation = tfds.features.FeaturesDict({
+            **observation_images,
+            "state": tfds.features.FeaturesDict({
+                "joint_position": tfds.features.Tensor(
+                    shape=(28,), dtype=tf.float32,
+                    doc=f"Joint positions in radians. Source: /sensors_data_raw.joint_data.joint_q. "
+                        f"{joint_structure_desc}"
+                ),
+                "joint_velocity": tfds.features.Tensor(
+                    shape=(28,), dtype=tf.float32,
+                    doc=f"Joint velocities in rad/s. Source: /sensors_data_raw.joint_data.joint_v. "
+                        f"{joint_structure_desc}"
+                ),
+                "joint_torque": tfds.features.Tensor(
+                    shape=(28,), dtype=tf.float32,
+                    doc=f"Joint torques in N·m. Source: /sensors_data_raw.joint_data.joint_torque. "
+                        f"{joint_structure_desc} "
+                        f"Measured joint torques from robot sensors."
+                ),
+                "eef_position": tfds.features.Tensor(
+                    shape=(12,), dtype=tf.float32,
+                    doc=f"End-effector position/pose state. {eef_obs_desc} "
+                        f"Units: radians for joint angles, meters for positions (if applicable)."
+                ),
+                "eef_velocity": tfds.features.Tensor(
+                    shape=(12,), dtype=tf.float32,
+                    doc=f"End-effector velocity. {eef_obs_desc} "
+                        f"Units: rad/s for joint velocities."
+                ),
+                "eef_effort": tfds.features.Tensor(
+                    shape=(12,), dtype=tf.float32,
+                    doc=f"End-effector effort/torque. {eef_obs_desc} "
+                        f"Units: N·m (Newton-meters) for torques."
+                ),
+                "tcp_position_left": tfds.features.Tensor(
+                    shape=(3,), dtype=tf.float32,
+                    doc="Left arm TCP (Tool Center Point) position [x, y, z] in meters relative to base_link. "
+                        "Computed using Forward Kinematics from joint positions via Drake library. "
+                        "This is the actual end-effector position, not hand joint angles."
+                ),
+                "tcp_position_right": tfds.features.Tensor(
+                    shape=(3,), dtype=tf.float32,
+                    doc="Right arm TCP (Tool Center Point) position [x, y, z] in meters relative to base_link. "
+                        "Computed using Forward Kinematics from joint positions via Drake library. "
+                        "This is the actual end-effector position, not hand joint angles."
+                ),
+                "tcp_orientation_left": tfds.features.Tensor(
+                    shape=(4,), dtype=tf.float32,
+                    doc="Left arm TCP orientation as quaternion [x, y, z, w] relative to base_link. "
+                        "Computed using Forward Kinematics from joint positions via Drake library. "
+                        "Format: ROS standard quaternion [x, y, z, w]."
+                ),
+                "tcp_orientation_right": tfds.features.Tensor(
+                    shape=(4,), dtype=tf.float32,
+                    doc="Right arm TCP orientation as quaternion [x, y, z, w] relative to base_link. "
+                        "Computed using Forward Kinematics from joint positions via Drake library. "
+                        "Format: ROS standard quaternion [x, y, z, w]."
+                ),
+            }),
+            "timestamp": tfds.features.Tensor(
+                shape=(), dtype=tf.int64,
+                doc="Timeline-aligned ROS timestamp in nanoseconds. "
+                    "Source: ROS message header stamp, aligned to the primary camera frame timeline. "
+                    "Used for temporal synchronization across all sensors. "
+                    "Units: nanoseconds (ROS time format)."
+            ),
+            "natural_language_instruction": tfds.features.Text(
+                doc="Episode-level natural language instruction describing the overall task goal. "
+                    "This instruction remains constant across all steps within an episode. "
+                    "Source: sidecar JSON 'globalInstruction' field (or 'NULL' if not present). "
+                    "Used by Open-X models (RT-1, RT-1-X) for training and inference. "
+                    "Example: 'pick and place packages', 'deliver items to storage area'."
+            ),
+            "subtask_language_instruction": tfds.features.Text(
+                doc="Step-level language instruction describing the current sub-task. "
+                    "Source: sidecar JSON marks (skillDetail/enSkillDetail fields). "
+                    "Dynamically changes per step based on the active mark. "
+                    "Example: 'pick package from conveyor belt', 'place package on storage machine'. "
+                    "Empty string if no mark is active for the step. "
+                    "This provides fine-grained task description in addition to the episode-level natural_language_instruction."
+            ),
+        })
+
+        action = tfds.features.FeaturesDict({
+            # Original joint/eef commands (for low-level control)
+            "agent": tfds.features.FeaturesDict({
+                "joint_position": tfds.features.Tensor(
+                    shape=(28,), dtype=tf.float32,
+                    doc=f"Commanded joint positions in radians. Source: /joint_cmd.joint_q. "
+                        f"Same order as observation/state/joint_position. {joint_structure_desc}"
+                ),
+                "joint_velocity": tfds.features.Tensor(
+                    shape=(28,), dtype=tf.float32,
+                    doc=f"Commanded joint velocities in rad/s. Source: /joint_cmd.joint_v. "
+                        f"Same order as observation/state/joint_velocity. {joint_structure_desc}"
+                ),
+                "joint_torque": tfds.features.Tensor(
+                    shape=(28,), dtype=tf.float32,
+                    doc=f"Commanded joint torques in N·m. Source: /joint_cmd.tau. "
+                        f"Feedforward torque commands sent to robot actuators. "
+                        f"Same order as observation/state/joint_torque."
+                ),
+                "eef_position": tfds.features.Tensor(
+                    shape=(12,), dtype=tf.float32,
+                    doc=f"End-effector position command. {eef_action_desc} "
+                        f"Units: radians for joint angles, meters for positions (if applicable)."
+                ),
+                "eef_velocity": tfds.features.Tensor(
+                    shape=(12,), dtype=tf.float32,
+                    doc=f"End-effector velocity command. {eef_action_desc} "
+                        f"Units: rad/s for joint velocities."
+                ),
+            }),
+            # Open-X format actions (for RT-1/RT-1-X training)
+            "world_vector": tfds.features.Tensor(
+                shape=(3,), dtype=tf.float32,
+                doc="TCP 3D position change (relative displacement) in meters. "
+                    "Computed as delta from previous step's TCP position using Forward Kinematics. "
+                    "Format: [x, y, z] relative to base_link. "
+                    "Compatibility mode: uses left arm value for single-arm model compatibility. "
+                    "Used by Open-X models (RT-1, RT-1-X) for training and inference. "
+                    "Range: typically [-2.0, 2.0] meters for RT-1-X."
+            ),
+            "rotation_delta": tfds.features.Tensor(
+                shape=(3,), dtype=tf.float32,
+                doc="TCP 3D rotation change (relative rotation) in radians. "
+                    "Computed as delta from previous step's TCP orientation using Forward Kinematics. "
+                    "Format: [roll, pitch, yaw] relative to base_link. "
+                    "Compatibility mode: uses left arm value for single-arm model compatibility. "
+                    "Used by Open-X models (RT-1, RT-1-X) for training and inference. "
+                    "Range: typically [-π/2, π/2] radians."
+            ),
+            "world_vector_left": tfds.features.Tensor(
+                shape=(3,), dtype=tf.float32,
+                doc="Left arm TCP position change (relative displacement) in meters. "
+                    "Computed as delta from previous step's left arm TCP position. "
+                    "Format: [x, y, z] relative to base_link. "
+                    "Optional field: provides detailed left arm information for user access."
+            ),
+            "world_vector_right": tfds.features.Tensor(
+                shape=(3,), dtype=tf.float32,
+                doc="Right arm TCP position change (relative displacement) in meters. "
+                    "Computed as delta from previous step's right arm TCP position. "
+                    "Format: [x, y, z] relative to base_link. "
+                    "Optional field: provides detailed right arm information for user access."
+            ),
+            "rotation_delta_left": tfds.features.Tensor(
+                shape=(3,), dtype=tf.float32,
+                doc="Left arm TCP rotation change (relative rotation) in radians. "
+                    "Computed as delta from previous step's left arm TCP orientation. "
+                    "Format: [roll, pitch, yaw] relative to base_link. "
+                    "Optional field: provides detailed left arm information for user access."
+            ),
+            "rotation_delta_right": tfds.features.Tensor(
+                shape=(3,), dtype=tf.float32,
+                doc="Right arm TCP rotation change (relative rotation) in radians. "
+                    "Computed as delta from previous step's right arm TCP orientation. "
+                    "Format: [roll, pitch, yaw] relative to base_link. "
+                    "Optional field: provides detailed right arm information for user access."
+            ),
+            "gripper_closedness_action": tfds.features.Tensor(
+                shape=(1,), dtype=tf.float32,
+                doc="Gripper open/close action (placeholder for dexterous hands). "
+                    "Value: 0.0 (placeholder, not meaningful for dexterous hands). "
+                    "For dexterous hands, full finger state is available in observation/state/eef_position (12 dims). "
+                    "Used by Open-X models (RT-1, RT-1-X) for training and inference. "
+                    "Range: [-1.0, 1.0] (but always 0.0 for dexterous hands)."
+            ),
+            "terminate_episode": tfds.features.Tensor(
+                shape=(), dtype=tf.float32,
+                doc="Episode termination flag. "
+                    "Value 1.0: terminate episode (end of trajectory), 0.0: continue. "
+                    "Set to 1.0 on the last step of each episode (is_last=True). "
+                    "Used by Open-X models (RT-1, RT-1-X) for training and inference. "
+                    "Range: [0.0, 1.0]."
+            ),
+        })
+
+        step_features = tfds.features.FeaturesDict({
+            "observation": observation,
+            "action": action,
+            "reward": tfds.features.Tensor(
+                shape=(), dtype=tf.float32,
+                doc="Dummy reward placeholder (always 0)."
+            ),
+            "discount": tfds.features.Tensor(
+                shape=(), dtype=tf.float32,
+                doc="Dummy discount placeholder (always 1)."
+            ),
+            "is_first": tfds.features.Tensor(
+                shape=(), dtype=tf.bool,
+                doc="True on the first aligned frame of an episode."
+            ),
+            "is_last": tfds.features.Tensor(
+                shape=(), dtype=tf.bool,
+                doc="True on the final aligned frame."
+            ),
+            "is_terminal": tfds.features.Tensor(
+                shape=(), dtype=tf.bool,
+                doc="True when the episode terminates (mirrors is_last)."
+            ),
+        })
+
+        episode_metadata = tfds.features.FeaturesDict({
+            "episode_id": tfds.features.Text(doc="Unique identifier derived from the bag filename."),
+            "bag_path": tfds.features.Text(doc="Absolute path to the ROS bag that produced this episode."),
+            "eef_type": tfds.features.Text(doc="Detected end-effector type (dexhand or leju_claw)."),
+            "eef_dim": tfds.features.Tensor(shape=(), dtype=tf.int32, doc="Dimension of the EEF vectors (2 or 12)."),
+            "timeline": tfds.features.Text(doc="Timeline reference used for alignment (currently 'camera')."),
+            "num_steps": tfds.features.Tensor(shape=(), dtype=tf.int32, doc="Number of aligned steps in the episode."),
+            "camera_info_json": tfds.features.Text(doc="Serialized sensor_msgs/CameraInfo for each camera."),
+            "camera_intrinsics_json": tfds.features.Text(doc="Intrinsic parameters per camera (JSON)."),
+            "sidecar_json": tfds.features.Text(doc="Original sidecar JSON with task prompts and marks."),
+            "camera_extrinsics_json": tfds.features.Text(doc="Optional URDF-derived extrinsics per camera."),
+            "joint_names_json": tfds.features.Text(doc="Ordered joint names if provided via URDF."),
+        })
+
+        metadata = tfds.core.MetadataDict({
+            "camera_info": self._meta.get("camera_info", {}),
+            "marks_by_step": self._meta.get("marks_by_step", []),
+            "sidecar": self._meta.get("sidecar_meta", {}),
+        })
+
+        info = tfds.core.DatasetInfo(
+            builder=self,
+            description=DATASET_DESCRIPTION,
+            features=tfds.features.FeaturesDict({
+                "steps": tfds.features.Dataset(step_features),
+                "episode_metadata": episode_metadata,
+            }),
+            homepage="https://github.com/google-deepmind/open_x_embodiment",
+            metadata=metadata,
+        )
+        info.doc = DATASET_DOC
+        return info
+
+    def _split_generators(self, dl_manager):
+        source_dir = Path(self._source_dir) if self._source_dir else Path(self.data_dir)
+        meta_path = source_dir / "rlds_metadata.json"
+        if meta_path.exists():
+            with open(meta_path, "r", encoding="utf-8") as f:
+                self._meta = json.load(f)
+                self._update_metadata_cache()
+        shard_paths_from_meta = self._meta.get("shards", [])
+        self._shards = []
+        if shard_paths_from_meta:
+            for shard_path in shard_paths_from_meta:
+                candidate = Path(shard_path)
+                if candidate.exists():
+                    self._shards.append(str(candidate))
+                else:
+                    rel = source_dir / candidate.name
+                    if rel.exists():
+                        self._shards.append(str(rel))
+        if not self._shards:
+            dataset_name = self._meta.get("dataset_name", "delivery_openx")
+            split = self._meta.get("split", "train")
+            pattern = f"{dataset_name}-{split}.tfrecord-*"
+            self._shards = [str(p) for p in sorted(source_dir.glob(pattern))]
+
+        split_name = self._meta.get("split", "train")
+        return {
+            split_name: self._generate_examples(self._shards)
+        }
+
+    def _parse_image(self, feat, prefix: str) -> Dict:
+        def _get_bytes(key: str) -> bytes:
+            return feat[key].bytes_list.value[0] if key in feat and feat[key].bytes_list.value else b""
+
+        def _get_str(key: str) -> str:
+            return _get_bytes(key).decode("utf-8") if key in feat and feat[key].bytes_list.value else ""
+
+        encoded_bytes = _get_bytes(f"{prefix}/encoded")
+        format_str = _get_str(f"{prefix}/format")
+        stream_raw = _get_str(f"{prefix}/stream_type") or ""
+        stream_type = stream_raw.lower()
+        camera = _get_str(f"{prefix}/camera")
+        topic = _get_str(f"{prefix}/topic")
+
+        img_array = None
+        bit_depth = 8 if stream_type != "depth" else 16
+
+        if encoded_bytes:
+            fmt_lower = format_str.lower()
+            stripped = encoded_bytes
+            # Detect depth PNG even if format string is "16UC1; compressedDepth png"
+            is_depth_png = (stream_type == "depth") and ("png" in fmt_lower or "compresseddepth" in fmt_lower)
+            if "png" in fmt_lower:
+                stripped, _ = _strip_png_padding(encoded_bytes)
+                bit_depth = _infer_png_bit_depth(stripped)
+            try:
+                if is_depth_png:
+                    target_dtype = tf.uint16 if bit_depth > 8 else tf.uint8
+                    decoded = tf.io.decode_png(stripped, dtype=target_dtype, channels=0)
+                    img_array = decoded.numpy()
+                    if img_array.ndim == 2:
+                        img_array = img_array[:, :, np.newaxis]
+                    elif img_array.ndim == 3 and img_array.shape[2] > 1:
+                        # Some drivers pack depth into RGB triplets; keep the first channel
+                        img_array = img_array[:, :, :1]
+                else:
+                    decoded = tf.io.decode_image(encoded_bytes, channels=3, expand_animations=False)
+                    img_array = decoded.numpy()
+                    bit_depth = 8
+                    if img_array.ndim == 2:
+                        img_array = np.stack([img_array] * 3, axis=-1)
+            except Exception as exc:
+                print(f"Warning: Failed to decode image from {prefix}: {exc}")
+
+        if img_array is None:
+            # Fall back to a minimal placeholder that still encodes dtype/bit depth
+            channels = 1 if stream_type == "depth" else 3
+            dtype = np.uint16 if (stream_type == "depth" and bit_depth > 8) else np.uint8
+            img_array = np.zeros((1, 1, channels), dtype=dtype)
+
+        return {
+            "image": img_array,
+            "bit_depth": int(bit_depth),
+            "format": format_str,
+            "camera": camera,
+            "topic": topic,
+            "stream_type": stream_raw,
+        }
+
+    def _parse_tensor(self, feat, key: str, length: int) -> List[float]:
+        if key in feat:
+            return list(feat[key].float_list.value)
+        return [0.0] * length
+
+    def _parse_step(self, example: tf.train.Example) -> Dict:
+        feat = example.features.feature
+
+        def _get_int(key):
+            return int(feat[key].int64_list.value[0]) if key in feat else 0
+
+        def _get_float(key):
+            return float(feat[key].float_list.value[0]) if key in feat else 0.0
+
+        def _get_bool(key):
+            return bool(_get_int(key))
+
+        def _get_str(key):
+            return feat[key].bytes_list.value[0].decode("utf-8") if key in feat and feat[key].bytes_list.value else ""
+
+        num_aux = int(self._meta.get("num_aux_streams", 0))
+        num_aux = max(0, min(num_aux, MAX_AUX_STREAMS))
+
+        observation = {
+            "image_primary": self._parse_image(feat, "observation/image_primary"),
+            "state": {
+                "joint_position": self._parse_tensor(feat, "observation/state/joint_position", 28),
+                "joint_velocity": self._parse_tensor(feat, "observation/state/joint_velocity", 28),
+                "joint_torque": self._parse_tensor(feat, "observation/state/joint_torque", 28),
+                "eef_position": self._parse_tensor(feat, "observation/state/eef_position", 12),
+                "eef_velocity": self._parse_tensor(feat, "observation/state/eef_velocity", 12),
+                "eef_effort": self._parse_tensor(feat, "observation/state/eef_effort", 12),
+                "tcp_position_left": self._parse_tensor(feat, "observation/state/tcp_position_left", 3),
+                "tcp_position_right": self._parse_tensor(feat, "observation/state/tcp_position_right", 3),
+                "tcp_orientation_left": self._parse_tensor(feat, "observation/state/tcp_orientation_left", 4),
+                "tcp_orientation_right": self._parse_tensor(feat, "observation/state/tcp_orientation_right", 4),
+            },
+            "timestamp": _get_int("timestamp"),
+            "natural_language_instruction": _get_str("observation/natural_language_instruction"),
+            "subtask_language_instruction": _get_str("observation/subtask_language_instruction"),
+        }
+        for i in range(1, num_aux + 1):
+            observation[f"image_aux_{i}"] = self._parse_image(feat, f"observation/image_aux_{i}")
+
+        action = {
+            "agent": {
+                "joint_position": self._parse_tensor(feat, "action/agent/joint_position", 28),
+                "joint_velocity": self._parse_tensor(feat, "action/agent/joint_velocity", 28),
+                "joint_torque": self._parse_tensor(feat, "action/agent/joint_torque", 28),
+                "eef_position": self._parse_tensor(feat, "action/agent/eef_position", 12),
+                "eef_velocity": self._parse_tensor(feat, "action/agent/eef_velocity", 12),
+            },
+            # Open-X format actions
+            "world_vector": self._parse_tensor(feat, "action/world_vector", 3),
+            "rotation_delta": self._parse_tensor(feat, "action/rotation_delta", 3),
+            "world_vector_left": self._parse_tensor(feat, "action/world_vector_left", 3),
+            "world_vector_right": self._parse_tensor(feat, "action/world_vector_right", 3),
+            "rotation_delta_left": self._parse_tensor(feat, "action/rotation_delta_left", 3),
+            "rotation_delta_right": self._parse_tensor(feat, "action/rotation_delta_right", 3),
+            "gripper_closedness_action": self._parse_tensor(feat, "action/gripper_closedness_action", 1),
+            "terminate_episode": _get_float("action/terminate_episode"),
+        }
+
+        return {
+            "observation": observation,
+            "action": action,
+            "reward": _get_float("reward"),
+            "discount": _get_float("discount"),
+            "is_first": _get_bool("is_first"),
+            "is_last": _get_bool("is_last"),
+            "is_terminal": _get_bool("is_last"),
+        }
+
+    def _generate_examples(self, shard_paths: List[str]):
+        episodes: Dict[str, List] = {}
+        for shard_path in shard_paths:
+            dataset = tf.data.TFRecordDataset([shard_path])
+            for raw in dataset:
+                example = tf.train.Example()
+                example.ParseFromString(raw.numpy())
+                feat = example.features.feature
+                episode_id = feat["episode_id"].bytes_list.value[0].decode("utf-8")
+                step_index = int(feat["step_index"].int64_list.value[0])
+                episodes.setdefault(episode_id, []).append((step_index, example))
+
+        for episode_id, steps_list in episodes.items():
+            steps_list.sort(key=lambda x: x[0])
+            steps = [self._parse_step(ex) for _, ex in steps_list]
+            first_ex = steps_list[0][1]
+            feat = first_ex.features.feature
+
+            def _meta_json(key):
+                return json.dumps(self._meta.get(key, {})) if key in self._meta else ""
+
+            camera_extrinsics_json = json.dumps(self._meta.get("camera_extrinsics", {}))
+            joint_names_json = json.dumps(self._meta.get("joint_names", []))
+            camera_intrinsics_json = json.dumps(self._meta.get("camera_info", {}))
+
+            def _feat_str(name: str, default: str = "") -> str:
+                if name in feat and feat[name].bytes_list.value:
+                    return feat[name].bytes_list.value[0].decode("utf-8")
+                return default
+
+            episode_metadata = {
+                "episode_id": episode_id,
+                "bag_path": feat.get("bag_path", feat.get("episode_id")).bytes_list.value[0].decode("utf-8"),
+                "eef_type": self._meta.get("eef_type", "unknown"),
+                "eef_dim": self._meta.get("eef_dim", 0),
+                "timeline": self._meta.get("timeline", "camera"),
+                "num_steps": len(steps),
+                "camera_info_json": json.dumps(self._meta.get("camera_info", {})),
+                "camera_intrinsics_json": camera_intrinsics_json,
+                "sidecar_json": json.dumps(self._meta.get("sidecar_meta", {})),
+                "camera_extrinsics_json": camera_extrinsics_json,
+                "joint_names_json": joint_names_json,
+            }
+
+            if "episode_metadata/camera_intrinsics_json" in feat:
+                episode_metadata["camera_intrinsics_json"] = _feat_str("episode_metadata/camera_intrinsics_json", camera_intrinsics_json)
+            if "episode_metadata/camera_extrinsics_json" in feat:
+                episode_metadata["camera_extrinsics_json"] = _feat_str("episode_metadata/camera_extrinsics_json", camera_extrinsics_json)
+
+            yield episode_id, {
+                "steps": steps,
+                "episode_metadata": episode_metadata,
+            }
