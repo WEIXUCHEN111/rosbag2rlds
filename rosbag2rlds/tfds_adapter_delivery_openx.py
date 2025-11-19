@@ -16,48 +16,84 @@ import tensorflow_datasets as tfds
 MAX_AUX_STREAMS = 8
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
-DATASET_DESCRIPTION = """
-Delivery robot demonstrations captured as ROS1 bags and exported to the Open-X RLDS
-schema. Each episode comes from a single bag recording with the following mappings:
+def _build_dataset_docs(meta: Dict) -> Tuple[str, str]:
+    """Generate dataset description/doc strings from metadata."""
+    if not meta:
+        default_desc = (
+            "Delivery robot demonstrations captured as ROS1 bags and exported to the "
+            "Open-X RLDS schema. Each episode corresponds to a single bag recording "
+            "aligned to the camera timeline."
+        )
+        default_doc = (
+            "Key fields\n==========\n\nObservation\n-----------\n"
+            "- image_primary/image: Head RGB stream (/cam_h/color/image_raw/compressed).\n"
+            "- image_aux_k/image: Auxiliary RGB/Depth streams.\n"
+            "- state/joint_* & state/eef_*: Proprioception from /sensors_data_raw and hand topics.\n"
+            "- timestamp: Nanoseconds aligned to primary camera.\n"
+            "- subtask_language_instruction: Step-level hint from sidecar marks.\n\n"
+            "Action\n------\n"
+            "- agent/joint_*: /joint_cmd.{joint_q,v,tau} commands.\n"
+            "- agent/eef_*: /leju_claw_command or dexhand command topics.\n\n"
+            "Episode metadata\n----------------\n"
+            "- camera intrinsics/extrinsics serialized to metadata JSON.\n"
+            "- sidecar_json: Raw prompts, marks, and annotations."
+        )
+        return default_desc, default_doc
 
-  • observation/image_primary.*  →  /cam_h/color/image_raw/compressed (head RGB stream)
-  • observation/image_aux_*.*    →  remaining RGB or depth topics (e.g. /cam_l, /cam_r)
-  • observation/state/joint_*    →  /sensors_data_raw.joint_data.{joint_q,v,tau}
-  • observation/state/eef_*      →  /dexhand/state or /leju_claw_state
-  • action/agent/joint_*         →  /joint_cmd.{joint_q,v,tau}
-  • action/agent/eef_*           →  /control_robot_hand_position or /leju_claw_command
-  • timestamps                   →  ROS message stamp aligned to the main camera timeline
+    dataset_name = meta.get("dataset_name", "delivery_openx")
+    bag_path = meta.get("bag_path") or meta.get("episode_id") or "N/A"
+    num_steps = meta.get("num_steps")
+    timeline = meta.get("timeline", "camera")
+    eef_type = meta.get("eef_type", "unknown")
+    rgb_topics = meta.get("rgb_topics", [])
+    depth_topics = meta.get("depth_topics", [])
+    marks = meta.get("marks_by_step") or []
 
-All numeric tensors retain their original units from the robot firmware (radians / rad·s⁻¹ /
-Newton-meters). End-effector vectors are padded/truncated to 12 dims to align with Open-X.
-""".strip()
+    desc_lines = [
+        f"{dataset_name} episode converted from bag: {bag_path}",
+        f"Aligned timeline: {timeline}, steps: {num_steps if num_steps is not None else 'unknown'}.",
+        f"End-effector type: {eef_type}, joint_state topic: {meta.get('sensors_data_raw_topic', 'N/A')}.",
+        "Camera streams:",
+    ]
+    if rgb_topics:
+        desc_lines += [f"  • RGB: {topic}" for topic in rgb_topics]
+    if depth_topics:
+        desc_lines += [f"  • Depth: {topic}" for topic in depth_topics]
+    if not (rgb_topics or depth_topics):
+        desc_lines.append("  • (no camera topics recorded)")
+    if marks:
+        desc_lines.append(f"Sidecar marks: {len(marks)} segment(s) mapped to subtask_language_instruction.")
+    desc_lines.append("Global instruction stored per step in observation/natural_language_instruction.")
 
-DATASET_DOC = """
-Key fields
-==========
+    shard_list = meta.get("shards", [])
+    shard_preview = ", ".join(shard_list[:2]) + (" ..." if len(shard_list) > 2 else "")
+    doc_lines = [
+        "Observation",
+        "-----------",
+        "- image_primary/image: main camera decoded frame (tfds.features.Image).",
+        "- image_aux_k/image: auxiliary RGB/Depth streams (see observation/image_aux_k/{camera,topic}).",
+        "- state/joint_position|velocity|torque: /sensors_data_raw.joint_data.{joint_q,v,tau}.",
+        "- state/eef_*: Hand/claw state padded to 12 dims.",
+        "- state/tcp_*: FK-based TCP pose (requires URDF during conversion).",
+        "- timestamp: int64 ns aligned to the primary camera timeline.",
+        "- camera_extrinsics_json: per-step extrinsics JSON (TF-derived or URDF fallback).",
+        "- subtask_language_instruction: step-level text from marks_by_step.",
+        "",
+        "Action",
+        "------",
+        "- agent/joint_*: /joint_cmd outputs.",
+        "- agent/eef_*: /leju_claw_command or dexhand command topic.",
+        "- world_vector / rotation_delta: TCP deltas (left arm mirrored to main action fields).",
+        "",
+        "Episode metadata",
+        "----------------",
+        "- camera_intrinsics_json / camera_extrinsics_json: per-camera parameters (URDF or TF fallback).",
+        "- camera_info: ROS CameraInfo snapshot for each camera slot.",
+        "- sidecar_json & marks_by_step: language annotations and timeline segments.",
+        f"- shards: {shard_preview if shard_preview else '(not recorded)'}",
+    ]
 
-Observation
------------
-- image_primary/image: tfds.features.Image storing the head RGB stream.
-- image_aux_k/image: additional RGB/Depth views (see `camera`/`topic`).
-- state/joint_position|velocity|torque: 28-DoF proprioception from /sensors_data_raw.
-- state/eef_*: 12-D end-effector state (dexhand) or padded claw state.
-- timestamp: int64 nanoseconds aligned to the primary camera.
-- subtask_language_instruction: step-level language hint from sidecar marks.
-
-Action
-------
-- agent/joint_position|velocity|torque: commands from /joint_cmd.
-- agent/eef_position|velocity: end-effector commands (dexhand or claw).
-
-Episode metadata
-----------------
-- camera_intrinsics_json / camera_extrinsics_json: per-camera parameters.
-- camera_info_json: serialized ROS CameraInfo.
-- sidecar_json: raw sidecar payload (prompts, marks, metadata).
-
-Note: global_language_instruction is stored in each step's observation/natural_language_instruction field.
-""".strip()
+    return "\n".join(desc_lines), "\n".join(doc_lines)
 
 
 def _image_branch(
@@ -132,7 +168,11 @@ class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
         self._source_dir = kwargs.pop("source_dir", None)
         self._meta: Dict = {}
         self._shards: List[str] = []
+        self._description: str = ""
+        self._doc: str = ""
         self._load_source_metadata()
+        if not self._description:
+            self._description, self._doc = _build_dataset_docs(self._meta)
         super().__init__(**kwargs)
         self._update_metadata_cache()
 
@@ -144,8 +184,10 @@ class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
             try:
                 with open(meta_path, "r", encoding="utf-8") as f:
                     self._meta = json.load(f)
+                    self._description, self._doc = _build_dataset_docs(self._meta)
             except Exception:
                 self._meta = {}
+                self._description, self._doc = _build_dataset_docs({})
         # Don't call _update_metadata_cache() here - it will be called after super().__init__()
 
     def _update_metadata_cache(self):
@@ -372,6 +414,10 @@ class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
                     "Empty string if no mark is active for the step. "
                     "This provides fine-grained task description in addition to the episode-level natural_language_instruction."
             ),
+            "camera_extrinsics_json": tfds.features.Text(
+                doc="Per-step camera extrinsics (JSON) derived from TF (if available) or URDF fallback. "
+                    "Contains parent_link/child_link/xyz/rpy/transform_matrix for each camera."
+            ),
         })
 
         action = tfds.features.FeaturesDict({
@@ -512,11 +558,13 @@ class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
             "camera_info": self._meta.get("camera_info", {}),
             "marks_by_step": self._meta.get("marks_by_step", []),
             "sidecar": self._meta.get("sidecar_meta", {}),
+            "camera_extrinsics": self._meta.get("camera_extrinsics", {}),
         })
 
+        desc, doc = _build_dataset_docs(self._meta)
         info = tfds.core.DatasetInfo(
             builder=self,
-            description=DATASET_DESCRIPTION,
+            description=desc,
             features=tfds.features.FeaturesDict({
                 "steps": tfds.features.Dataset(step_features),
                 "episode_metadata": episode_metadata,
@@ -524,7 +572,7 @@ class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
             homepage="https://github.com/google-deepmind/open_x_embodiment",
             metadata=metadata,
         )
-        info.doc = DATASET_DOC
+        info.doc = doc
         return info
 
     def _split_generators(self, dl_manager):
@@ -655,6 +703,7 @@ class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
             "timestamp": _get_int("timestamp"),
             "natural_language_instruction": _get_str("observation/natural_language_instruction"),
             "subtask_language_instruction": _get_str("observation/subtask_language_instruction"),
+            "camera_extrinsics_json": _get_str("observation/camera_extrinsics_json"),
         }
         for i in range(1, num_aux + 1):
             observation[f"image_aux_{i}"] = self._parse_image(feat, f"observation/image_aux_{i}")

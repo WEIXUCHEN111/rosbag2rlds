@@ -763,6 +763,7 @@ def convert_bag(args: argparse.Namespace, bag_path: Path) -> Dict:
             pass  # camera_extrinsics_json_str already initialized
         
         feat["episode_metadata/camera_extrinsics_json"] = camera_extrinsics_json_str
+        feat["observation/camera_extrinsics_json"] = camera_extrinsics_json_str
         # Natural language instruction (episode-level, same for all steps, stored in each step's observation)
         feat["observation/natural_language_instruction"] = global_instruction_str
         # Subtask language instruction (step-level, dynamic)
