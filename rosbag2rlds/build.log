@@ -1,0 +1,10 @@
+time="2025-11-20T10:57:46+08:00" level=warning msg="/Users/xuchen.wei/Kuavo-Data-Tool-Box/rosbag2rlds/docker-compose.yaml: the attribute `version` is obsolete, it will be ignored, please remove it to avoid potential confusion"
+#1 [internal] load local bake definitions
+#1 reading from stdin 572B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 3.21kB done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/osrf/ros:noetic-desktop

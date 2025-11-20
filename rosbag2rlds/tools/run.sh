@@ -85,28 +85,131 @@ echo "项目ID: $COS_PROJECTID"
 echo ""
 
 # metadata.json 保存路径
-METADATA_JSON="$COS_FILE_VOLUME/metadata.json"
+METADATA_JSON="/tmp/metadata.json"
+METADATA_RAW_JSON="/tmp/metadata_raw.json"
 
-# 获取 metadata.json（每次都重新下载，避免批量处理时混淆）
-echo "正在获取记录$COS_RECORDID的 metadata 数据..."
-if curl --location --request GET "https://openapi.coscene.cn/dataplatform/v1alpha1/projects/$COS_PROJECTID/records/$COS_RECORDID" \
-  --header "Authorization: Bearer ${COS_TOKEN}" \
-  --header 'Accept: */*' \
-  --header 'Host: openapi.coscene.cn' \
-  --header 'Connection: keep-alive' | jq 'if .customFieldValues == null then {} else .customFieldValues | map({(.property.name): .text.value}) | add end' > "$METADATA_JSON"; then
-  echo "✅ Metadata 数据已成功保存到: $METADATA_JSON"
-  # 显示 metadata 内容（可选）
-  if [[ -s "$METADATA_JSON" ]]; then
-    echo "📊 Metadata 内容:"
-    jq '.' "$METADATA_JSON" 2>/dev/null || echo "  (无法解析 JSON)"
+# Step 1.1: 从 CoScene API 获取 data_id
+echo "正在从 CoScene 记录获取 data_id..."
+
+# 准备 Basic Auth（如果未设置）
+if [ -z "${basicAuth:-}" ]; then
+  if [ -n "${COS_TOKEN:-}" ]; then
+    # COS_TOKEN 应该是 "apiKey:apiSecret" 格式，需要 base64 编码
+    basicAuth=$(echo -n "$COS_TOKEN" | base64)
+    echo "   使用 COS_TOKEN 生成 Basic Auth"
   else
-    echo "⚠️ metadata.json 为空"
+    echo "⚠️  未设置 basicAuth 或 COS_TOKEN 环境变量"
+    echo "   无法调用 CoScene API 获取 data_id"
+  fi
+fi
+
+# 从 CoScene API 获取 data_id
+if [ -z "${data_id:-}" ] && [ -n "${basicAuth:-}" ]; then
+  set +e  # 临时关闭错误退出
+  data_id=$(curl --location --request GET "https://openapi.coscene.cn/dataplatform/v1alpha1/projects/$COS_PROJECTID/records/$COS_RECORDID" \
+    --header "Authorization: Basic ${basicAuth}" \
+    --header 'Accept: */*' \
+    --header 'Host: openapi.coscene.cn' \
+    --header 'Connection: keep-alive' \
+    2>/dev/null | jq -r '.customFieldValues[] | select(.property.name=="data_id") | .text.value // empty' 2>/dev/null)
+  curl_exit_code=$?
+  set -e  # 重新启用错误退出
+
+  if [ $curl_exit_code -eq 0 ] && [ -n "$data_id" ]; then
+    echo "✅ 从 CoScene API 获取到 data_id: $data_id"
+  else
+    echo "⚠️  无法从 CoScene API 获取 data_id (curl exit code: $curl_exit_code)"
+    data_id=""
+  fi
+fi
+
+# Step 1.2: 使用 data_id 从 Kuavo API 获取完整的 metadata
+if [ -n "${data_id:-}" ] && [ -n "${kuavoAuth:-}" ]; then
+  echo "正在从 Kuavo API 获取完整 metadata (data_id=$data_id)..."
+
+  set +e  # 临时关闭错误退出
+  if curl -sS -L -H "kuavo-auth: bearer $kuavoAuth" \
+    "http://gym.lejurobot.com/api/kuavo-task/data/detail-with-mark?id=$data_id" \
+    | jq '.data' > "$METADATA_RAW_JSON" 2>/dev/null; then
+
+    set -e  # 重新启用错误退出
+    echo "✅ metadata_raw.json 下载成功"
+  else
+    set -e  # 重新启用错误退出
+    echo "❌ metadata_raw.json 下载失败"
+    rm -f "$METADATA_RAW_JSON"
   fi
 else
-  echo "❌ 获取 metadata 数据失败，创建空 metadata.json"
-  echo '{}' > "$METADATA_JSON"
-  echo "已生成空 metadata.json，继续执行后续步骤"
+  if [ -z "${data_id:-}" ]; then
+    echo "⚠️  未找到 data_id，跳过 Kuavo API 调用"
+  fi
+  if [ -z "${kuavoAuth:-}" ]; then
+    echo "⚠️  未设置 kuavoAuth，跳过 Kuavo API 调用"
+  fi
 fi
+echo ""
+
+# Step 1.3: 处理 metadata_raw.json 生成最终的 metadata.json
+if [ -f "$METADATA_RAW_JSON" ] && [ -s "$METADATA_RAW_JSON" ]; then
+  echo "正在处理 metadata_raw.json 生成 metadata.json..."
+
+  if jq '{
+    primaryScene: (.topScene // ""),
+    primarySceneCode: (.topSceneCode // ""),
+    deviceSn: (.deviceSn // ""),
+    secondaryScene: (.scene // ""),
+    secondarySceneCode: (.sceneCode // ""),
+    initSceneText: (.initSceneText // ""),
+    tertiarySceneCode: (.subSceneCode // ""),
+    taskGroupCode: (.taskGroupCode // ""),
+    taskCode: (.taskCode // ""),
+    tertiaryScene: (.subScene // ""),
+    taskGroupName: (.taskGroupName // ""),
+    englishInitSceneText: (.englishInitSceneText // ""),
+    taskName: (.taskName // ""),
+    globalInstruction: (
+      (.marks // []) |
+      map(.enSkillDetail // "") |
+      map(select(. != "")) |
+      join(", ")
+    ),
+    eefType: (.eefType // ""),
+    marks: (
+      (.marks // []) | map({
+        markStart: (.markStart // ""),
+        taskID: (.taskID // ""),
+        markEnd: (.markEnd // ""),
+        duration: (.duration // ""),
+        skillDetail: (.skillDetail // ""),
+        startPosition: ((.startPosition|tostring) // ""),
+        markType: (.markType // ""),
+        endPosition: ((.endPosition|tostring) // ""),
+        skillAtomic: (.skillAtomic // ""),
+        enSkillDetail: (.enSkillDetail // "")
+      })
+    )
+  }' "$METADATA_RAW_JSON" > "$METADATA_JSON" 2>/dev/null; then
+    echo "✅ metadata.json 生成成功"
+    rm -f "$METADATA_RAW_JSON"
+  else
+    echo "❌ metadata.json 生成失败"
+    rm -f "$METADATA_RAW_JSON"
+    echo '{}' > "$METADATA_JSON"
+  fi
+else
+  # 如果没有从 Kuavo API 获取到数据，检查是否有已存在的 metadata.json
+  if [ -f "$COS_FILE_VOLUME/metadata.json" ]; then
+    echo "⚠️  未能从 Kuavo API 获取数据，使用已存在的 metadata.json"
+    cp "$COS_FILE_VOLUME/metadata.json" "$METADATA_JSON"
+  else
+    echo "⚠️  未能获取 metadata，创建空 metadata.json"
+    echo '{}' > "$METADATA_JSON"
+  fi
+fi
+
+# 显示最终的 metadata.json
+echo "📊 最终 metadata.json 内容:"
+jq '.' "$METADATA_JSON" 2>/dev/null || echo "  (无法解析 JSON)"
 echo ""
 
 # Step 2: 执行 ROSbag 到 Open-X RLDS 转换

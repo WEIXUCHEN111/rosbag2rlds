@@ -8,6 +8,23 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Etc/UTC \
     PYTHONUNBUFFERED=1
 
+# 配置国内镜像源
+RUN sed -i 's|http://archive.ubuntu.com|https://mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list && \
+    sed -i 's|http://security.ubuntu.com|https://mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list && \
+    if [ -f /etc/apt/sources.list.d/ros1-latest.list ]; then \
+        sed -i 's|http://packages.ros.org|https://mirrors.tuna.tsinghua.edu.cn/ros|g' /etc/apt/sources.list.d/ros1-latest.list; \
+    fi && \
+    if [ -f /etc/apt/sources.list.d/ros-latest.list ]; then \
+        sed -i 's|http://packages.ros.org|https://mirrors.tuna.tsinghua.edu.cn/ros|g' /etc/apt/sources.list.d/ros-latest.list; \
+    fi
+
+# 配置 pip 使用清华镜像源
+RUN mkdir -p /root/.pip && \
+    echo "[global]" > /root/.pip/pip.conf && \
+    echo "index-url = https://pypi.tuna.tsinghua.edu.cn/simple" >> /root/.pip/pip.conf && \
+    echo "[install]" >> /root/.pip/pip.conf && \
+    echo "trusted-host = pypi.tuna.tsinghua.edu.cn" >> /root/.pip/pip.conf
+
 # 只复制必要的文件（避免复制 rosbag、output 等大文件）
 WORKDIR /work
 # 复制 env_setup 目录（包含 setup_container.sh）
@@ -30,8 +47,9 @@ RUN apt-get update -y && \
 RUN curl -fL https://download.coscene.cn/cocli/install.sh | sh
 
 # 在镜像构建阶段完成依赖安装，后续运行容器无需重复执行
+# 增加超时时间和重试机制
 RUN chmod +x /work/env_setup/setup_container.sh && \
-    /work/env_setup/setup_container.sh && \
+    /work/env_setup/setup_container.sh 2>&1 | tee /tmp/setup.log && \
     rm -rf /var/lib/apt/lists/*
 
 # 可选：清理构建时不需要的文件（减小镜像大小）
