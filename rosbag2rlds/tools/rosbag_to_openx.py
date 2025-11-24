@@ -700,6 +700,8 @@ def convert_bag(args: argparse.Namespace, bag_path: Path) -> Dict:
     camera_extrinsics_from_tf = None
     # Track final camera extrinsics (from TF or URDF) for metadata
     final_camera_extrinsics = camera_extrinsics
+    # Track if we've successfully extracted extrinsics (to avoid trying every step)
+    final_camera_extrinsics_extracted = False
     
     total_steps = 0
     for new_idx, step_idx in enumerate(valid_indices):
@@ -743,10 +745,12 @@ def convert_bag(args: argparse.Namespace, bag_path: Path) -> Dict:
             
             if camera_extrinsics_from_tf:
                 camera_extrinsics_current = camera_extrinsics_from_tf
-                # Update final camera extrinsics for metadata (use first frame's TF values as reference)
-                if new_idx == 0:
-                    print(f"✓ Extracted camera extrinsics from TF for {len(camera_extrinsics_from_tf)} cameras (dynamic)")
+                # Update final camera extrinsics for metadata (use first successful TF values)
+                # Try multiple steps until we successfully extract extrinsics (TF may not be available at first step)
+                if not final_camera_extrinsics_extracted:
+                    print(f"✓ Extracted camera extrinsics from TF for {len(camera_extrinsics_from_tf)} cameras (dynamic) at step {new_idx}")
                     final_camera_extrinsics = camera_extrinsics_from_tf.copy()
+                    final_camera_extrinsics_extracted = True
         else:
             # Use URDF extrinsics as fallback (static)
             if camera_extrinsics:

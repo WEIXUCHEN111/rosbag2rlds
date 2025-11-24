@@ -413,10 +413,59 @@ else
   exit 1
 fi
 
-# Step 5: 跳过上传（文件保留在 /cos/outputs 目录下）
-echo "========== Step 5: 跳过上传 =========="
-echo "💡 转换结果已保存在: $FINAL_OUTPUT_DIR"
-echo "💡 如需上传到 CoScene，请后续手动处理"
+# Step 5: 上传转换结果到指定记录
+echo "========== Step 5: 上传到指定记录 =========="
+
+if [[ -z "${recordName:-}" ]]; then
+  echo "⚠️  未设置 recordName 环境变量，跳过上传"
+  echo "💡 转换结果已保存在: $FINAL_OUTPUT_DIR"
+  echo "💡 如需上传到 CoScene，请设置 recordName 环境变量"
+else
+  echo "目标记录ID: $recordName"
+  echo "上传文件夹: $FINAL_OUTPUT_DIR"
+
+  # 检查输出目录是否存在
+  if [[ ! -d "$FINAL_OUTPUT_DIR" ]]; then
+    echo "❌ 输出目录不存在: $FINAL_OUTPUT_DIR"
+    exit 1
+  fi
+
+  # 获取文件夹名称（bag_basename）
+  FOLDER_NAME=$(basename "$FINAL_OUTPUT_DIR")
+  echo "文件夹名称: $FOLDER_NAME"
+
+  # 复制到 /cos/files 目录（cocli 只能访问当前记录的文件）
+  TEMP_UPLOAD_DIR="$COS_FILE_VOLUME/rlds_upload_temp"
+  rm -rf "$TEMP_UPLOAD_DIR"
+  mkdir -p "$TEMP_UPLOAD_DIR"
+
+  echo "正在复制文件到 $TEMP_UPLOAD_DIR ..."
+  if cp -r "$FINAL_OUTPUT_DIR" "$TEMP_UPLOAD_DIR/"; then
+    echo "✅ 文件复制成功"
+  else
+    echo "❌ 文件复制失败"
+    rm -rf "$TEMP_UPLOAD_DIR"
+    exit 1
+  fi
+
+  # 列出临时目录内容（调试用）
+  echo "临时目录内容:"
+  ls -lh "$TEMP_UPLOAD_DIR/"
+
+  # 上传文件到目标记录（使用相对路径）
+  echo "正在上传文件到记录 $recordName ..."
+  if cocli record file copy "$COS_RECORDID" "$recordName" --files "rlds_upload_temp/" -f; then
+    echo "✅ 已成功上传文件到 $recordName"
+  else
+    echo "❌ 上传失败"
+    rm -rf "$TEMP_UPLOAD_DIR"
+    exit 1
+  fi
+
+  # 清理临时目录
+  rm -rf "$TEMP_UPLOAD_DIR"
+  echo "✅ 临时文件清理完成"
+fi
 
 echo "🎉 所有处理完成！"
 
