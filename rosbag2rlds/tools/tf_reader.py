@@ -36,7 +36,7 @@ class TFBuffer:
         target_frame: str,
         source_frame: str,
         timestamp_ns: int,
-        tolerance_ns: int = 100000000,  # 100ms tolerance
+        tolerance_ns: int = 200000000,  # 100ms tolerance
         visited: Optional[set] = None,  # Track visited frames to prevent cycles
     ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
         """

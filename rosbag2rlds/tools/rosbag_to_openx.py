@@ -689,6 +689,10 @@ def convert_bag(args: argparse.Namespace, bag_path: Path) -> Dict:
     prev_tcp_quat_right = None
     prev_eef_pos = None
     prev_eef_rot = None
+
+    # Track TF lookup failures for diagnostics
+    tf_lookup_failures_left = 0
+    tf_lookup_failures_right = 0
     
     # Pre-compute common strings to avoid repeated encoding
     episode_id_str = legacy_writer._str(episode_id)
@@ -801,22 +805,44 @@ def convert_bag(args: argparse.Namespace, bag_path: Path) -> Dict:
         
         if use_tf:
             # Priority 1: Use TF if available
+            # Use larger tolerance for handling dropped frames (500ms instead of default 100ms)
+            tf_tolerance_ns = int(os.getenv("TF_TOLERANCE_MS", "500")) * 1000000  # Convert ms to ns
             try:
                 tcp_left = get_tcp_pose_from_tf(
-                    tf_buffer, args.base_frame, tcp_frame_left_actual, ts_ns
+                    tf_buffer, args.base_frame, tcp_frame_left_actual, ts_ns, tolerance_ns=tf_tolerance_ns
                 )
                 if tcp_left is not None:
                     tcp_pos_left, tcp_quat_left = tcp_left
-                elif new_idx < 3:  # Only print warning for first few steps
-                    print(f"Warning: Failed to get left TCP pose from TF at step {new_idx} (frame: {tcp_frame_left_actual}, base: {args.base_frame})")
-                
+                elif prev_tcp_pos_left is not None:
+                    # Fallback: Use previous frame's data if TF lookup fails (handle dropped frames)
+                    tcp_pos_left = prev_tcp_pos_left.copy()
+                    tcp_quat_left = prev_tcp_quat_left.copy()
+                    tf_lookup_failures_left += 1
+                    if tf_lookup_failures_left <= 5:  # Print first 5 failures
+                        print(f"⚠️  Step {new_idx}: Left TCP TF lookup failed (ts={ts_ns}), using previous frame. Total failures: {tf_lookup_failures_left}")
+                else:
+                    # No previous frame available, will use zeros (should only happen at step 0)
+                    tf_lookup_failures_left += 1
+                    if new_idx < 3:
+                        print(f"❌ Step {new_idx}: Left TCP TF lookup failed and no previous frame available (will use zeros)")
+
                 tcp_right = get_tcp_pose_from_tf(
-                    tf_buffer, args.base_frame, tcp_frame_right_actual, ts_ns
+                    tf_buffer, args.base_frame, tcp_frame_right_actual, ts_ns, tolerance_ns=tf_tolerance_ns
                 )
                 if tcp_right is not None:
                     tcp_pos_right, tcp_quat_right = tcp_right
-                elif new_idx < 3:  # Only print warning for first few steps
-                    print(f"Warning: Failed to get right TCP pose from TF at step {new_idx} (frame: {tcp_frame_right_actual}, base: {args.base_frame})")
+                elif prev_tcp_pos_right is not None:
+                    # Fallback: Use previous frame's data if TF lookup fails (handle dropped frames)
+                    tcp_pos_right = prev_tcp_pos_right.copy()
+                    tcp_quat_right = prev_tcp_quat_right.copy()
+                    tf_lookup_failures_right += 1
+                    if tf_lookup_failures_right <= 5:  # Print first 5 failures
+                        print(f"⚠️  Step {new_idx}: Right TCP TF lookup failed (ts={ts_ns}), using previous frame. Total failures: {tf_lookup_failures_right}")
+                else:
+                    # No previous frame available, will use zeros (should only happen at step 0)
+                    tf_lookup_failures_right += 1
+                    if new_idx < 3:
+                        print(f"❌ Step {new_idx}: Right TCP TF lookup failed and no previous frame available (will use zeros)")
             except Exception as e:
                 if new_idx < 3:  # Only print error for first few steps
                     print(f"Warning: Failed to get TCP pose from TF at step {new_idx}: {e}")
@@ -956,6 +982,18 @@ def convert_bag(args: argparse.Namespace, bag_path: Path) -> Dict:
             print(f"  wrote {new_idx}/{len(valid_indices)} steps")
 
     writer.close()
+
+    # Print TF lookup failure statistics
+    if use_tf and (tf_lookup_failures_left > 0 or tf_lookup_failures_right > 0):
+        print(f"\n⚠️  TF Lookup Failure Statistics:")
+        print(f"  Left TCP failures: {tf_lookup_failures_left}/{len(valid_indices)} ({100.0*tf_lookup_failures_left/len(valid_indices):.2f}%)")
+        print(f"  Right TCP failures: {tf_lookup_failures_right}/{len(valid_indices)} ({100.0*tf_lookup_failures_right/len(valid_indices):.2f}%)")
+        print(f"  Note: Failed frames used previous frame's TCP pose to avoid zeros")
+        if tf_lookup_failures_left > len(valid_indices) * 0.1 or tf_lookup_failures_right > len(valid_indices) * 0.1:
+            print(f"  ⚠️  WARNING: >10% of frames had TF lookup failures. Consider:")
+            print(f"     1. Increasing TF_TOLERANCE_MS (current: {tf_tolerance_ns/1000000:.0f}ms)")
+            print(f"     2. Checking TF data quality in the bag file")
+            print(f"     3. Using FK calculation instead (remove --tf_topic or set to empty)")
 
     if clip_window and marks:
         start, end = clip_window
