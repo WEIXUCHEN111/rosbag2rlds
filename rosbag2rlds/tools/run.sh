@@ -413,26 +413,112 @@ else
   exit 1
 fi
 
-# Step 5: 上传转换结果到指定记录
-echo "========== Step 5: 上传到指定记录 =========="
+# Step 5: 合并所有 episodes 到最终 TFDS 格式
+echo "========== Step 5: 合并 Episodes 到 TFDS 格式 =========="
+
+# 检测脚本运行位置，自动调整路径
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "$SCRIPT_DIR" == "/app" ]]; then
+  # 在镜像中运行，使用 /app/tools/
+  COMBINE_SCRIPT="/app/tools/combine_episodes_to_tfds.py"
+else
+  # 在挂载模式下运行，使用相对路径
+  COMBINE_SCRIPT="tools/combine_episodes_to_tfds.py"
+fi
+
+# 设置合并参数
+OUTPUT_ROOT="/cos/outputs"
+FINAL_MERGED_DIR="$OUTPUT_ROOT/delivery_openx_final"
+DATASET_NAME="${dataset_name:-delivery_openx}"
+SPLIT="${split:-train}"
+
+echo "合并脚本: $COMBINE_SCRIPT"
+echo "输入目录: $OUTPUT_ROOT"
+echo "输出目录: $FINAL_MERGED_DIR"
+echo ""
+
+echo "开始合并 episodes..."
+COMBINE_START_TIME=$(date +%s)
+
+COMBINE_ARGS=(
+  "python3" "$COMBINE_SCRIPT"
+  "--output_dir" "$OUTPUT_ROOT"
+  "--merged_dir" "$FINAL_MERGED_DIR"
+  "--dataset_name" "$DATASET_NAME"
+  "--split" "$SPLIT"
+)
+
+echo "📝 执行命令: ${COMBINE_ARGS[*]}"
+echo ""
+
+if timeout 36000 "${COMBINE_ARGS[@]}"; then
+  COMBINE_END_TIME=$(date +%s)
+  COMBINE_DURATION=$((COMBINE_END_TIME - COMBINE_START_TIME))
+  echo ""
+  echo "✅ Episodes 合并成功！"
+  echo "⏱️  合并耗时: ${COMBINE_DURATION} 秒"
+
+  # 检查最终输出目录
+  FINAL_TFDS_DIR="$FINAL_MERGED_DIR/$DATASET_NAME/1.0.0"
+  if [[ -d "$FINAL_TFDS_DIR" ]]; then
+    echo "📂 最终 TFDS 目录: $FINAL_TFDS_DIR"
+    echo "📊 目录结构:"
+    ls -lh "$FINAL_TFDS_DIR" || true
+
+    # 显示 train 目录内容
+    TRAIN_DIR="$FINAL_TFDS_DIR/$SPLIT"
+    if [[ -d "$TRAIN_DIR" ]]; then
+      echo ""
+      echo "📊 $SPLIT 目录内容:"
+      ls -lh "$TRAIN_DIR" | head -20 || true
+
+      # 统计 tfrecord 文件
+      TFRECORD_COUNT=$(find "$TRAIN_DIR" -name "*.tfrecord*" -type f 2>/dev/null | wc -l)
+      TOTAL_SIZE=$(du -sh "$TRAIN_DIR" 2>/dev/null | cut -f1)
+      echo ""
+      echo "📦 TFRecord 文件数: $TFRECORD_COUNT"
+      echo "📊 总大小: $TOTAL_SIZE"
+    fi
+  else
+    echo "⚠️ 最终 TFDS 目录不存在: $FINAL_TFDS_DIR"
+    echo "⚠️ 将使用原始转换结果上传"
+    FINAL_TFDS_DIR=""
+  fi
+else
+  echo "❌ Episodes 合并失败"
+  echo "⚠️ 将使用原始转换结果上传"
+  FINAL_TFDS_DIR=""
+fi
+echo ""
+
+# Step 6: 上传最终数据集到指定记录
+echo "========== Step 6: 上传到指定记录 =========="
 
 if [[ -z "${recordName:-}" ]]; then
   echo "⚠️  未设置 recordName 环境变量，跳过上传"
-  echo "💡 转换结果已保存在: $FINAL_OUTPUT_DIR"
+  if [[ -n "$FINAL_TFDS_DIR" && -d "$FINAL_TFDS_DIR" ]]; then
+    echo "💡 最终 TFDS 数据集已保存在: $FINAL_TFDS_DIR"
+  else
+    echo "💡 转换结果已保存在: $FINAL_OUTPUT_DIR"
+  fi
   echo "💡 如需上传到 CoScene，请设置 recordName 环境变量"
 else
   echo "目标记录ID: $recordName"
-  echo "上传文件夹: $FINAL_OUTPUT_DIR"
 
-  # 检查输出目录是否存在
-  if [[ ! -d "$FINAL_OUTPUT_DIR" ]]; then
-    echo "❌ 输出目录不存在: $FINAL_OUTPUT_DIR"
+  # 优先上传合并后的 TFDS 数据集，如果不存在则上传原始转换结果
+  UPLOAD_DIR=""
+  if [[ -n "$FINAL_TFDS_DIR" && -d "$FINAL_TFDS_DIR" ]]; then
+    UPLOAD_DIR="$FINAL_TFDS_DIR"
+    echo "上传类型: 合并后的 TFDS 数据集"
+    echo "上传目录: $UPLOAD_DIR"
+  elif [[ -d "$FINAL_OUTPUT_DIR" ]]; then
+    UPLOAD_DIR="$FINAL_OUTPUT_DIR"
+    echo "上传类型: 原始转换结果"
+    echo "上传目录: $UPLOAD_DIR"
+  else
+    echo "❌ 没有可上传的目录"
     exit 1
   fi
-
-  # 获取文件夹名称（bag_basename）
-  FOLDER_NAME=$(basename "$FINAL_OUTPUT_DIR")
-  echo "文件夹名称: $FOLDER_NAME"
 
   # 复制到 /cos/files 目录（cocli 只能访问当前记录的文件）
   TEMP_UPLOAD_DIR="$COS_FILE_VOLUME/rlds_upload_temp"
@@ -440,7 +526,7 @@ else
   mkdir -p "$TEMP_UPLOAD_DIR"
 
   echo "正在复制文件到 $TEMP_UPLOAD_DIR ..."
-  if cp -r "$FINAL_OUTPUT_DIR" "$TEMP_UPLOAD_DIR/"; then
+  if cp -r "$UPLOAD_DIR" "$TEMP_UPLOAD_DIR/"; then
     echo "✅ 文件复制成功"
   else
     echo "❌ 文件复制失败"
@@ -450,12 +536,23 @@ else
 
   # 列出临时目录内容（调试用）
   echo "临时目录内容:"
-  ls -lh "$TEMP_UPLOAD_DIR/"
+  ls -lhR "$TEMP_UPLOAD_DIR/" | head -50 || ls -lh "$TEMP_UPLOAD_DIR/"
 
   # 上传文件到目标记录（使用相对路径）
   echo "正在上传文件到记录 $recordName ..."
   if cocli record file copy "$COS_RECORDID" "$recordName" --files "rlds_upload_temp/" -f; then
     echo "✅ 已成功上传文件到 $recordName"
+
+    if [[ -n "$FINAL_TFDS_DIR" && -d "$FINAL_TFDS_DIR" ]]; then
+      echo "📂 上传的 TFDS 数据集结构:"
+      echo "   rlds_upload_temp/"
+      echo "   └── 1.0.0/"
+      echo "       ├── dataset_info.json"
+      echo "       ├── features.json"
+      echo "       └── $SPLIT/"
+      echo "           ├── $DATASET_NAME-$SPLIT.tfrecord-00000-of-XXXXX"
+      echo "           └── ..."
+    fi
   else
     echo "❌ 上传失败"
     rm -rf "$TEMP_UPLOAD_DIR"
