@@ -321,8 +321,12 @@ def generate_tfds_format(
     print(f"   TFDS builder will generate into cache: {builder.data_dir}")
 
     download_config = tfds.download.DownloadConfig(
-        download_mode=tfds.download.GenerateMode.FORCE_REDOWNLOAD
+        download_mode=tfds.download.GenerateMode.FORCE_REDOWNLOAD,
+        register_checksums=False,
+        manual_dir=str(merged_dir),
     )
+    print("   TFDS offline mode enabled:")
+    print(f"     manual_dir={download_config.manual_dir}")
 
     try:
         print(f"   Generating TFDS format files via download_and_prepare()...")
