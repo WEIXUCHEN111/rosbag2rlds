@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""TFDS adapter for the Open-X delivery dataset."""
+"""TFDS builder for creating the Open-X delivery dataset.
+
+This module contains the full TFDS builder class used to generate TFDS datasets
+from RLDS-formatted TFRecord files. It includes all the logic for parsing data,
+generating dataset_info.json, and creating the standard TFDS directory structure.
+
+Use this module when you need to CREATE a TFDS dataset (e.g., via download_and_prepare()).
+For loading existing TFDS datasets, use tfds_adapter_delivery_openx.py instead.
+"""
 
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import tensorflow as tf
@@ -15,6 +24,7 @@ import tensorflow_datasets as tfds
 
 MAX_AUX_STREAMS = 8
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
 
 def _build_dataset_docs(meta: Dict) -> Tuple[str, str]:
     """Generate dataset description/doc strings from metadata."""
@@ -156,16 +166,42 @@ def _infer_png_bit_depth(data: bytes) -> int:
     return int(ihdr_data[8])
 
 
-class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
-    """TFDS builder for delivery_openx RLDS dataset."""
+class DeliveryOpenxBuilder(tfds.core.GeneratorBasedBuilder):
+    """TFDS builder for delivery_openx RLDS dataset.
+    
+    This builder is used to CREATE TFDS datasets from RLDS-formatted TFRecord files.
+    It includes all parsing logic and generates dataset_info.json, features.json, etc.
+    
+    Usage:
+        from leju.tools.tfds_builder_delivery_openx import DeliveryOpenxBuilder
+        
+        builder = DeliveryOpenxBuilder(source_dir="/path/to/merged_dataset")
+        builder.download_and_prepare()  # Generates TFDS format files
+        ds = builder.as_dataset(split="train")
+    """
 
+    # Set the dataset name explicitly to avoid using class name (delivery_openx_builder)
+    # This ensures files are generated in {data_dir}/delivery_openx/1.0.0/ instead of
+    # {data_dir}/delivery_openx_builder/1.0.0/
+    name = "delivery_openx"
+    
     VERSION = tfds.core.Version("1.0.0")
     RELEASE_NOTES = {
         "1.0.0": "Initial release of delivery_openx dataset."
     }
 
     def __init__(self, **kwargs):
+        # CRITICAL: Store source_dir BEFORE super().__init__() because TFDS may modify it
+        # source_dir is where the actual TFRecord files and rlds_metadata.json are located
         self._source_dir = kwargs.pop("source_dir", None)
+        # Convert to absolute path to avoid issues with relative paths
+        if self._source_dir:
+            self._source_dir = str(Path(self._source_dir).resolve())
+        
+        # Store the explicitly provided data_dir before super().__init__()
+        # TFDS may auto-adjust data_dir if it detects existing dataset structure,
+        # but we need to preserve the user's intent for source_dir
+        self._explicit_data_dir = kwargs.get("data_dir", None)
         self._meta: Dict = {}
         self._shards: List[str] = []
         self._description: str = ""
@@ -197,6 +233,155 @@ class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
         self.info.metadata["camera_info"] = meta.get("camera_info", {})
         self.info.metadata["marks_by_step"] = meta.get("marks_by_step", [])
         self.info.metadata["sidecar"] = meta.get("sidecar_meta", {})
+
+    def _reshard_tfds_split(
+        self,
+        split_dir: Path,
+        dataset_name: str,
+        split: str,
+        desired_num_shards: int,
+    ) -> List[Path]:
+        import tensorflow as tf  # Local import to avoid unused-dependency issues
+
+        current_shards = sorted(split_dir.glob("*.tfrecord*"))
+        if len(current_shards) == desired_num_shards:
+            return current_shards
+
+        if desired_num_shards <= 0:
+            raise ValueError("desired_num_shards must be positive when re-sharding TFDS output")
+
+        print(
+            f"   ⚠️ TFDS 实际生成 {len(current_shards)} 个分片，与期望 {desired_num_shards} 不符，开始重新分片"
+        )
+        tmp_dir = split_dir / "__tmp_reshard"
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        writers: List[tf.io.TFRecordWriter] = []
+        tmp_paths: List[Path] = []
+        for idx in range(desired_num_shards):
+            name = f"{dataset_name}-{split}.tfrecord-{idx:05d}-of-{desired_num_shards:05d}"
+            tmp_path = tmp_dir / name
+            writers.append(tf.io.TFRecordWriter(str(tmp_path)))
+            tmp_paths.append(tmp_path)
+
+        shard_index = 0
+        for src in current_shards:
+            for raw in tf.compat.v1.io.tf_record_iterator(str(src)):
+                writers[shard_index].write(raw)
+                shard_index = (shard_index + 1) % desired_num_shards
+
+        for writer in writers:
+            writer.close()
+
+        for src in current_shards:
+            src.unlink(missing_ok=True)
+
+        new_paths: List[Path] = []
+        for tmp_path in tmp_paths:
+            dest = split_dir / tmp_path.name
+            tmp_path.replace(dest)
+            new_paths.append(dest)
+
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        print(f"   ✓ 重新分片完成，共 {len(new_paths)} 个 TFDS 分片")
+        return new_paths
+
+    def export_static_tfds(
+        self,
+        target_root: Union[str, Path],
+        split: str = "train",
+        *,
+        clean_target: bool = True,
+        desired_num_shards: Optional[int] = None,
+    ) -> Dict[str, object]:
+        """Copy generated TFDS artifacts into target_root.
+
+        Args:
+            target_root: Root directory that should contain the static TFDS dataset.
+            split: Dataset split to export (default: "train").
+            clean_target: Whether to delete existing files in the target split dir.
+
+        Returns:
+            Dict with dataset_name/version, destination directories, and shard lists.
+        """
+
+        if not target_root:
+            raise ValueError("target_root must be provided when exporting TFDS artifacts")
+
+        dataset_name = getattr(self, "name", None) or (
+            self.info.full_name.split("/")[0] if getattr(self, "info", None) else "delivery_openx"
+        )
+        version_str = str(self.VERSION)
+        generated_dir = Path(self.data_dir)
+        if not generated_dir.exists():
+            raise FileNotFoundError(f"Builder data_dir does not exist: {generated_dir}")
+
+        source_split_dir = generated_dir / split
+        shard_sources: List[Path]
+        if source_split_dir.exists():
+            shard_sources = sorted(source_split_dir.glob("*.tfrecord*"))
+        else:
+            pattern = f"{dataset_name}-{split}.tfrecord-*"
+            shard_sources = sorted(generated_dir.glob(pattern))
+            source_split_dir = generated_dir
+        if not shard_sources:
+            raise FileNotFoundError(
+                f"TFDS split directory missing shard files. looked in {source_split_dir}"
+            )
+
+        target_root_path = Path(target_root).expanduser().resolve()
+        target_version_dir = target_root_path / dataset_name / version_str
+        target_split_dir = target_version_dir / split
+        target_version_dir.mkdir(parents=True, exist_ok=True)
+
+        if clean_target and target_split_dir.exists():
+            shutil.rmtree(target_split_dir)
+        target_split_dir.mkdir(parents=True, exist_ok=True)
+
+        copied_shards: List[Path] = []
+        for shard_path in shard_sources:
+            if not shard_path.is_file():
+                continue
+            dest_path = target_split_dir / shard_path.name
+            shutil.copy2(shard_path, dest_path)
+            copied_shards.append(dest_path)
+
+        if not copied_shards:
+            raise RuntimeError(
+                f"No TFDS shards were copied from {source_split_dir}. Ensure download_and_prepare() completed successfully."
+            )
+
+        if desired_num_shards and desired_num_shards > 0:
+            if len(copied_shards) != desired_num_shards:
+                copied_shards = self._reshard_tfds_split(
+                    target_split_dir,
+                    dataset_name,
+                    split,
+                    desired_num_shards,
+                )
+
+        tfds_shards = [str(path.relative_to(target_root_path)) for path in sorted(copied_shards)]
+
+        metadata_files: List[str] = []
+        for json_name in ("dataset_info.json", "features.json", "metadata.json"):
+            src = generated_dir / json_name
+            if not src.exists():
+                raise FileNotFoundError(f"Missing TFDS metadata file: {src}")
+            dst = target_version_dir / json_name
+            shutil.copy2(src, dst)
+            metadata_files.append(str(dst.relative_to(target_root_path)))
+
+        return {
+            "dataset_name": dataset_name,
+            "version": version_str,
+            "tfds_dir": str(target_version_dir),
+            "split": split,
+            "split_dir": str(target_split_dir),
+            "tfds_shards": tfds_shards,
+            "metadata_files": metadata_files,
+        }
 
     def _camera_slot_specs(self) -> Tuple[Dict[str, str], List[Dict[str, str]]]:
         """Return primary and auxiliary camera stream specs inferred from metadata."""
@@ -495,7 +680,7 @@ class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
                 doc="Right arm TCP rotation change (relative rotation) in radians. "
                     "Computed as delta from previous step's right arm TCP orientation. "
                     "Format: [roll, pitch, yaw] relative to base_link. "
-                    "Optional field: provides detailed right arm information for user access."
+                    "Optional field: provides detailed left arm information for user access."
             ),
             "gripper_closedness_action": tfds.features.Tensor(
                 shape=(1,), dtype=tf.float32,
@@ -576,7 +761,36 @@ class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
         return info
 
     def _split_generators(self, dl_manager):
-        source_dir = Path(self._source_dir) if self._source_dir else Path(self.data_dir)
+        """
+        Generate splits for the dataset.
+        
+        IMPORTANT: TFDS automatically adjusts builder.data_dir when it detects
+        an existing dataset directory structure ({data_dir}/{name}/{version}/).
+        This is TFDS's version management feature.
+        
+        However, for finding source files (TFRecord files and rlds_metadata.json),
+        we MUST use the original user-provided source_dir, NOT the auto-adjusted data_dir.
+        
+        Example:
+        - User provides: source_dir="/path/to/merged", data_dir="/path/to/merged"
+        - merge_tfrecords() creates: /path/to/merged/delivery_openx/1.0.0/train/*.tfrecord
+        - TFDS detects this structure and adjusts: builder.data_dir = "/path/to/merged/delivery_openx/1.0.0"
+        - But we still need source_dir="/path/to/merged" to find rlds_metadata.json and TFRecord files
+        """
+        # CRITICAL: Always use self._source_dir (the original user-provided path)
+        # Do NOT use self.data_dir which may have been auto-adjusted by TFDS
+        # self._source_dir points to the directory containing rlds_metadata.json and TFRecord files
+        if not self._source_dir:
+            # Fallback to data_dir only if source_dir was not provided
+            # But this should not happen in normal usage
+            source_dir = Path(self.data_dir)
+            print(f"⚠️  Warning: source_dir not provided, using data_dir: {source_dir}")
+        else:
+            source_dir = Path(self._source_dir).resolve()  # Use absolute path
+        
+        print(f"📂 _split_generators: Using source_dir={source_dir} (original user path)")
+        print(f"   Builder.data_dir={self.data_dir} (may be auto-adjusted by TFDS)")
+        
         meta_path = source_dir / "rlds_metadata.json"
         if meta_path.exists():
             with open(meta_path, "r", encoding="utf-8") as f:
@@ -587,19 +801,68 @@ class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
         if shard_paths_from_meta:
             for shard_path in shard_paths_from_meta:
                 candidate = Path(shard_path)
-                if candidate.exists():
+                # Try absolute path first
+                if candidate.is_absolute() and candidate.exists():
                     self._shards.append(str(candidate))
-                else:
-                    rel = source_dir / candidate.name
-                    if rel.exists():
-                        self._shards.append(str(rel))
+                    continue
+                
+                # Try relative to source_dir (including subdirectories)
+                rel_full = source_dir / candidate
+                if rel_full.exists():
+                    self._shards.append(str(rel_full))
+                    continue
+                
+                # Fallback: try in train/ subdirectory (common structure)
+                train_rel = source_dir / "delivery_openx" / "1.0.0" / "train" / candidate.name
+                if train_rel.exists():
+                    self._shards.append(str(train_rel))
+                    continue
+                
+                # Last fallback: just filename in source_dir
+                rel_name = source_dir / candidate.name
+                if rel_name.exists():
+                    self._shards.append(str(rel_name))
+                    continue
+                
+                # If still not found, log a warning but continue
+                print(f"⚠️  Warning: Could not find shard file: {shard_path}")
+                print(f"   Tried: {candidate} (absolute)")
+                print(f"   Tried: {rel_full} (relative to source_dir)")
+                print(f"   Tried: {train_rel} (in train/ subdirectory)")
+                print(f"   Tried: {rel_name} (filename only)")
+        
+        # If no shards found from metadata, try globbing
         if not self._shards:
             dataset_name = self._meta.get("dataset_name", "delivery_openx")
             split = self._meta.get("split", "train")
-            pattern = f"{dataset_name}-{split}.tfrecord-*"
-            self._shards = [str(p) for p in sorted(source_dir.glob(pattern))]
-
+            # Try multiple patterns - use recursive glob to find files anywhere
+            patterns = [
+                f"**/{dataset_name}-{split}.tfrecord-*",  # Recursive (most flexible)
+                f"{dataset_name}-{split}.tfrecord-*",  # In source_dir root
+                f"delivery_openx/1.0.0/train/{dataset_name}-{split}.tfrecord-*",  # Standard structure
+            ]
+            for pattern in patterns:
+                found = list(source_dir.glob(pattern))
+                if found:
+                    self._shards = [str(p) for p in sorted(found)]
+                    print(f"📦 Found {len(self._shards)} shard files via glob pattern: {pattern}")
+                    break
+        
+        if not self._shards:
+            raise ValueError(
+                f"No TFRecord shard files found. "
+                f"Source dir: {source_dir}, "
+                f"Metadata shards: {shard_paths_from_meta[:3]}..."
+            )
+        
+        print(f"📦 Found {len(self._shards)} shard files for split '{self._meta.get('split', 'train')}'")
         split_name = self._meta.get("split", "train")
+        num_shards = max(1, len(self._shards))
+
+        # NOTE: We pass absolute paths to _generate_examples (required for file reading)
+        # TFDS will automatically calculate relative paths from builder.data_dir to generate filepathTemplate
+        # However, if TFDS cannot correctly infer the template (e.g., due to data_dir auto-adjustment),
+        # we fix it in combine_episodes_to_tfds.py after generation
         return {
             split_name: self._generate_examples(self._shards)
         }
@@ -769,7 +1032,7 @@ class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
 
             episode_metadata = {
                 "episode_id": episode_id,
-                "bag_path": feat.get("bag_path", feat.get("episode_id")).bytes_list.value[0].decode("utf-8"),
+                "bag_path": _feat_str("bag_path", episode_id),  # Use episode_id as fallback if bag_path is missing
                 "eef_type": self._meta.get("eef_type", "unknown"),
                 "eef_dim": self._meta.get("eef_dim", 0),
                 "timeline": self._meta.get("timeline", "camera"),

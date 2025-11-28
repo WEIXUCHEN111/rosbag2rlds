@@ -14,10 +14,9 @@ Conversion utilities that turn ROS bag recordings into Open-X RLDS datasets.
 - **`synchronization.py`**: 多传感器数据时间同步工具
 - **`sidecar_utils.py`**: 辅助 JSON 文件（sidecar）处理工具
 - **`writer.py`**: TFRecord 数据写入工具
-- **`verify_openx_delivery.py`**: 转换结果验证脚本
+- **`verify_openx_delivery.py`**: 转换结果验证脚本,验证转换出来的数据集是否符合要求
 - **`run.sh`**: 云端执行脚本（用于容器环境）
 - **`run_conversion.sh`**: 本地转换执行脚本
-- **`package_openx_delivery.sh`**: 数据集打包脚本
 
 ### `docs/` - 文档目录
 包含项目相关的技术文档：
@@ -50,8 +49,6 @@ Conversion utilities that turn ROS bag recordings into Open-X RLDS datasets.
 
 ### 根目录文件
 - **`tfds_adapter_delivery_openx.py`**: TFDS 构建器，使转换后的数据可以通过 `tfds.load` 在 Open-X notebooks 中加载
-- **`ARCHITECTURE.md`**: 项目架构说明文档
-- **`CONVERSION_GUIDE_CN.md`**: 端到端工作流程指南（转换 → 验证 → TFDS）
 - **`Dockerfile`**: Docker 镜像构建文件
 - **`docker-compose.yaml`**: Docker Compose 配置文件，用于启动容器环境
 
