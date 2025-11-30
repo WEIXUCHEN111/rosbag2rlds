@@ -1,0 +1,812 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""One-pass conversion: multiple rosbags -> final TFDS dataset (one bag -> one shard).
+
+- 扫描 input_root 下的子目录，每个子目录包含 .bag 和 sidecar .json。
+- 每个 bag 解析/对齐后，直接写 TFDS 分片（默认一包一分片），命名遵循 TFDS 规范。
+- 最终输出目录：<output_dir>/delivery_openx/1.0.0/{dataset_info,features,metadata}.json + train/*.tfrecord-xxxxx-of-YYYYYY
+- 完全离线：禁用 TFDS GCS/下载，不依赖 TFDS Builder 的二次解码。
+
+注意：字段/形状/dtype 依据 leju/tools/tfds_builder_delivery_openx.py 的 _info 定义。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+# Force offline TFDS/GCS and silence cloud auth before importing TF/TFDS
+os.environ.setdefault("TFDS_DISABLE_DOWNLOAD", "1")
+os.environ.setdefault("TFDS_DISABLE_GCS", "1")
+os.environ.setdefault("TFDS_GCS_DISABLED", "1")
+os.environ.setdefault("TFDS_DATA_DIR", str(Path("~/.tfds").expanduser()))
+# 防止 TF 初始化时尝试访问 GCE 元数据 / GCS
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+os.environ.setdefault("ABSL_LOGGING_MIN_LOG_LEVEL", "3")
+os.environ.setdefault("NO_GCE_CHECK", "1")
+os.environ.setdefault("GOOGLE_CLOUD_DISABLE_AUTH", "1")
+os.environ.setdefault("GOOGLE_AUTH_DISABLE_GCE_CHECK", "1")
+os.environ.setdefault("GCE_METADATA_HOST", "0.0.0.0")
+os.environ.setdefault("GCE_METADATA_IP", "0.0.0.0")
+os.environ.setdefault("GOOGLE_APPLICATION_CREDENTIALS", "")
+# 尝试禁用 TF 新版 GCS 插件以避免凭证探测
+os.environ.setdefault("TF_USE_LEGACY_GCS_IMPLEMENTATION", "1")
+os.environ.setdefault("TF_GCS_DISABLE_AUTH", "1")
+
+def _disable_google_auth_http():
+    """Monkey-patch google-auth to skip any metadata/GCE probing."""
+    try:
+        import google.auth.compute_engine._metadata as _metadata  # type: ignore
+        _metadata.ping = lambda *args, **kwargs: False
+        _metadata.get = lambda *args, **kwargs: None
+        _metadata._GCE_METADATA_ROOT = "http://0.0.0.0"
+    except Exception:
+        pass
+
+_disable_google_auth_http()
+
+import numpy as np
+import tensorflow as tf
+import tensorflow_datasets as tfds
+from tensorflow_datasets.core import naming
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.sidecar_utils import (
+    clip_window_cover_all_marks,
+    load_sidecar,
+    marks_to_step_ranges,
+)
+from tools.synchronization import build_alignments_batch
+from tools.rosbag_reader import read_all_topics
+from tools.urdf_utils import extract_camera_extrinsics, extract_joint_order, load_urdf
+from tools.drake_fk_utils import create_fk_calculator
+from tools.tf_reader import read_tf_from_bag, get_tcp_pose_from_tf, find_urdf_in_mount_path
+from tools.tfds_builder_delivery_openx import (
+    DeliveryOpenxBuilder,
+    _infer_png_bit_depth,
+)
+from tools.rosbag_to_openx import compute_rotation_delta, _build_step_instructions
+
+try:
+    import rosbag  # type: ignore
+except ImportError as exc:  # pragma: no cover
+    raise ImportError("rosbag module is required") from exc
+
+# Feature schema helper: simplified from tfds_builder_delivery_openx.py
+TFDS_VERSION = "1.0.0"
+DATASET_NAME = "delivery_openx"
+
+
+_DUMMY_CACHE: Dict[Tuple[int, str], bytes] = {}
+
+
+@dataclass
+class CameraStreamSpec:
+    topic: str
+    stream_kind: str  # "rgb" or "depth"
+    camera: str       # "head", "left", "right", etc.
+    role: str         # "primary" or "aux"
+    aux_slot: Optional[int] = None
+
+    def key_prefix(self) -> str:
+        if self.role == "primary":
+            return "observation/image_primary"
+        assert self.aux_slot is not None
+        return f"observation/image_aux_{self.aux_slot}"
+
+
+def _parse_topics(topics_str: str) -> List[str]:
+    return [t.strip() for t in topics_str.split(",") if t.strip()]
+
+
+def _infer_camera_name(topic: str) -> str:
+    lower = topic.lower()
+    if "/cam_h/" in lower:
+        return "head"
+    if "/cam_l/" in lower:
+        return "left"
+    if "/cam_r/" in lower:
+        return "right"
+    return topic.split("/")[-2] if "/" in topic else topic
+
+
+def _align_streams(
+    camera_streams: Dict[str, Tuple[CameraStreamSpec, Tuple[List[bytes], np.ndarray, List[str]]]],
+    main_topic: str,
+) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+    _, (_, ts_main, _) = camera_streams[main_topic]
+    ts_maps = {}
+    for topic, (_, (_, ts, _)) in camera_streams.items():
+        if len(ts) == 0:
+            ts_maps[topic] = np.full_like(ts_main, -1)
+            continue
+        idx = np.searchsorted(ts, ts_main, side="left")
+        idx = np.clip(idx, 0, len(ts) - 1)
+        ts_maps[topic] = idx
+    return ts_main, ts_maps
+
+
+def _build_camera_specs(args) -> Tuple[CameraStreamSpec, List[CameraStreamSpec]]:
+    rgb_topics = _parse_topics(args.rgb_topics)
+    depth_topics = _parse_topics(args.depth_topics)
+    main_topic = args.main_rgb_topic
+    specs: List[CameraStreamSpec] = []
+    main_spec = None
+    for topic in rgb_topics:
+        spec = CameraStreamSpec(
+            topic=topic,
+            stream_kind="rgb",
+            camera=_infer_camera_name(topic),
+            role="primary" if topic == main_topic else "aux",
+            aux_slot=None,
+        )
+        if spec.role == "primary":
+            main_spec = spec
+        specs.append(spec)
+    aux_slot = 1
+    for spec in specs:
+        if spec.role == "aux":
+            spec.aux_slot = aux_slot
+            aux_slot += 1
+    for topic in depth_topics:
+        specs.append(
+            CameraStreamSpec(
+                topic=topic,
+                stream_kind="depth",
+                camera=_infer_camera_name(topic),
+                role="aux",
+                aux_slot=aux_slot,
+            )
+        )
+        aux_slot += 1
+    if main_spec is None:
+        main_spec = CameraStreamSpec(topic=main_topic, stream_kind="rgb", camera="head", role="primary")
+    aux_specs = [s for s in specs if s.role == "aux"]
+    return main_spec, aux_specs
+
+
+def _ensure_permissions(root: Path):
+    """Ensure generated files/dirs are writable even if created by root."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        dpath = Path(dirpath)
+        try:
+            dpath.chmod(0o777)
+        except Exception:
+            pass
+        for name in dirnames:
+            try:
+                (dpath / name).chmod(0o777)
+            except Exception:
+                pass
+        for name in filenames:
+            try:
+                (dpath / name).chmod(0o666)
+            except Exception:
+                pass
+
+
+def _dummy_image(channels: int, dtype: tf.dtypes.DType, encoding_format: str = "png") -> bytes:
+    """Return a cached 1x1 image with the requested channel/dtype/format."""
+    key = (channels, dtype.name, encoding_format)
+    if key not in _DUMMY_CACHE:
+        arr = tf.zeros((1, 1, channels), dtype=dtype)
+        if encoding_format == "jpeg":
+            # JPEG only supports uint8, cast if needed.
+            if dtype != tf.uint8:
+                arr = tf.cast(arr, tf.uint8)
+            _DUMMY_CACHE[key] = tf.image.encode_jpeg(arr).numpy()
+        else:
+            _DUMMY_CACHE[key] = tf.image.encode_png(arr).numpy()
+    return _DUMMY_CACHE[key]
+
+
+def _bit_depth(encoded: bytes, fmt: str, stream_kind: str) -> int:
+    if not encoded:
+        return 0
+    fmt_lower = (fmt or "").lower()
+    if "png" in fmt_lower or stream_kind == "depth":
+        return int(_infer_png_bit_depth(encoded))
+    return 8
+
+
+def _row(arr: Optional[np.ndarray], idx: Optional[np.ndarray], step_idx: int, dim: int) -> np.ndarray:
+    if arr is None or idx is None or len(arr) == 0 or len(idx) == 0:
+        return np.zeros(dim, dtype=np.float32)
+    j = int(idx[step_idx])
+    if j < 0 or j >= len(arr):
+        return np.zeros(dim, dtype=np.float32)
+    row = np.asarray(arr[j], dtype=np.float32)
+    if row.shape[0] < dim:
+        padded = np.zeros(dim, dtype=np.float32)
+        padded[: row.shape[0]] = row
+        return padded
+    return row[:dim]
+
+
+def _adapt_camera_streams(
+    all_data: Dict,
+    specs: List[CameraStreamSpec],
+) -> Dict[str, Tuple[CameraStreamSpec, Tuple[List[bytes], np.ndarray, List[str]]]]:
+    """Map requested specs to available topics (compressed <-> compressedDepth fallback)."""
+    available_topics = set(all_data.get("camera_streams", {}).keys())
+
+    def _adapt(topic: str) -> str:
+        if topic in available_topics:
+            return topic
+        if topic.endswith("compressedDepth"):
+            alt = topic.replace("compressedDepth", "compressed")
+            if alt in available_topics:
+                return alt
+        if topic.endswith("compressed"):
+            alt = topic.replace("compressed", "compressedDepth")
+            if alt in available_topics:
+                return alt
+        return topic
+
+    camera_streams: Dict[str, Tuple[CameraStreamSpec, Tuple[List[bytes], np.ndarray, List[str]]]] = {}
+    for spec in specs:
+        topic = _adapt(spec.topic)
+        data_tuple = all_data["camera_streams"].get(topic, ([], np.array([], np.int64), []))
+        camera_streams[spec.topic] = (spec, data_tuple)
+    return camera_streams
+
+
+def _auto_detect_tcp_frames(tf_buffer) -> Tuple[str, str]:
+    """Heuristically pick TCP frame names from TF buffer (best-effort)."""
+    if tf_buffer is None:
+        return "", ""
+    frames = list(tf_buffer.transforms.keys())
+    left = next((f for f in frames if "zarm_l7" in f and "end_effector" in f), "")
+    if not left:
+        left = next((f for f in frames if "zarm_l7" in f and "link" in f), "")
+    right = next((f for f in frames if "zarm_r7" in f and "end_effector" in f), "")
+    if not right:
+        right = next((f for f in frames if "zarm_r7" in f and "link" in f), "")
+    return left, right
+
+
+def _strip_png_padding(data: bytes) -> Tuple[bytes, int]:
+    sig = b"\x89PNG\r\n\x1a\n"
+    if not data:
+        return data, 0
+    idx = data.find(sig)
+    if idx > 0:
+        return data[idx:], idx
+    return data, 0
+
+
+def _reencode_image(spec: CameraStreamSpec, encoded: bytes, fmt: str) -> Tuple[bytes, str]:
+    """Decode + re-encode to canonical PNG/JPEG so TF decode_image never fails."""
+    if encoded is None or len(encoded) == 0:
+        dtype = tf.uint16 if spec.stream_kind == "depth" else tf.uint8
+        default_fmt = "png" if spec.stream_kind == "depth" else "jpeg"
+        return _dummy_image(1 if spec.stream_kind == "depth" else 3, dtype, default_fmt), default_fmt
+    fmt_lower = (fmt or "").lower()
+    try:
+        if spec.stream_kind == "depth" or "depth" in fmt_lower or "png" in fmt_lower:
+            data, _ = _strip_png_padding(encoded)
+            dtype = tf.uint16 if spec.stream_kind == "depth" else tf.uint8
+            decoded = tf.io.decode_png(data, dtype=dtype, channels=0)
+            arr = decoded
+            if len(arr.shape) == 2:
+                arr = tf.expand_dims(arr, -1)
+            if len(arr.shape) == 3 and arr.shape[-1] > 1:
+                arr = arr[..., :1]
+            encoded_new = tf.image.encode_png(arr)
+            return encoded_new.numpy(), "png"
+        else:
+            # treat as RGB
+            decoded = tf.image.decode_image(encoded, channels=3, expand_animations=False)
+            encoded_new = tf.image.encode_png(decoded)  # png for safety
+            return encoded_new.numpy(), "png"
+    except Exception:
+        dtype = tf.uint16 if spec.stream_kind == "depth" else tf.uint8
+        default_fmt = "png" if spec.stream_kind == "depth" else "jpeg"
+        return _dummy_image(1 if spec.stream_kind == "depth" else 3, dtype, default_fmt), default_fmt
+
+
+
+def _episode_from_bag(
+    args,
+    bag_dir: Path,
+    main_spec: CameraStreamSpec,
+    aux_specs: List[CameraStreamSpec],
+) -> Tuple[List[Dict], Dict, Dict]:
+    bag_path = next(bag_dir.glob("*.bag"))
+    sidecars = list(bag_dir.glob("*.json"))
+    sidecar_path = sidecars[0] if sidecars else None
+    sidecar = load_sidecar(sidecar_path) if sidecar_path else {}
+
+    bag = rosbag.Bag(str(bag_path), "r")
+    tf_buffer, tf_timestamps = read_tf_from_bag(bag, getattr(args, "tf_topic", "/tf"))
+    all_data = read_all_topics(
+        bag,
+        camera_topics=[main_spec.topic] + [s.topic for s in aux_specs],
+        joint_cmd_topic=args.joint_cmd_topic,
+        sensors_data_raw_topic=args.sensors_data_raw_topic,
+        camera_info_topics=_parse_topics(args.camera_info_topics),
+    )
+    bag.close()
+
+    camera_streams = _adapt_camera_streams(all_data, [main_spec] + aux_specs)
+    ts_main, idx_maps = _align_streams(camera_streams, main_spec.topic)
+    n_steps = len(ts_main)
+    if n_steps == 0:
+        raise ValueError(f"No frames found for {bag_path}")
+
+    jc = all_data["joint_cmd"]
+    sdr = all_data["sensors_data_raw"]
+    lc_pos, lc_vel, lc_ts = all_data["leju_claw_cmd"]
+    ls_pos, ls_vel, ls_eff, ls_ts = all_data["leju_claw_state"]
+    dx_pos, dx_ts = all_data["dexhand_cmd"]
+    ds_pos, ds_vel, ds_eff, ds_ts = all_data["dexhand_state"]
+
+    cam_info_map = {}
+    for topic in _parse_topics(args.camera_info_topics):
+        info = all_data["camera_info"].get(topic)
+        if info:
+            cam_info_map[_infer_camera_name(topic)] = info
+
+    marks = marks_to_step_ranges(sidecar, n_steps)
+    step_instructions_full = _build_step_instructions(marks, n_steps)
+    global_instruction = sidecar.get("globalInstruction", "NULL")
+    clip_window = clip_window_cover_all_marks(sidecar, n_steps) if args.clip_to_marks else None
+    if clip_window:
+        valid_indices = list(range(clip_window[0], clip_window[1] + 1))
+    else:
+        valid_indices = list(range(n_steps))
+    step_instruction_for_loop = [step_instructions_full[i] for i in valid_indices]
+
+    src_ts_dict = {}
+    if len(jc["ts"]) > 0:
+        src_ts_dict[args.joint_cmd_topic] = jc["ts"]
+    if len(sdr["ts"]) > 0:
+        src_ts_dict[args.sensors_data_raw_topic] = sdr["ts"]
+    if len(lc_ts) > 0:
+        src_ts_dict["leju_claw_cmd"] = lc_ts
+    if len(ls_ts) > 0:
+        src_ts_dict["leju_claw_state"] = ls_ts
+    if len(dx_ts) > 0:
+        src_ts_dict["dexhand_cmd"] = dx_ts
+    if len(ds_ts) > 0:
+        src_ts_dict["dexhand_state"] = ds_ts
+    batch_alignments = build_alignments_batch(src_ts_dict, ts_main, dst_topic=main_spec.topic)
+    idx_joint_action = batch_alignments.get(args.joint_cmd_topic)
+    idx_joint_state = batch_alignments.get(args.sensors_data_raw_topic)
+    idx_lc = batch_alignments.get("leju_claw_cmd")
+    idx_ls = batch_alignments.get("leju_claw_state")
+    idx_dx = batch_alignments.get("dexhand_cmd")
+    idx_ds = batch_alignments.get("dexhand_state")
+
+    eef_type = args.eef
+    if eef_type == "auto":
+        eef_type = "leju_claw" if max(len(lc_ts), len(ls_ts)) >= max(len(dx_ts), len(ds_ts)) else "dexhand"
+    eef_dim = 2 if eef_type == "leju_claw" else 12
+
+    camera_extrinsics = {}
+    joint_names: List[str] = []
+    if args.urdf:
+        urdf_path = Path(args.urdf)
+        if not urdf_path.exists():
+            mount_urdf = find_urdf_in_mount_path(urdf_path.name, mount_path="/cos/files")
+            if mount_urdf:
+                urdf_path = Path(mount_urdf)
+        if urdf_path.exists():
+            urdf_tree = load_urdf(urdf_path)
+            joint_names = extract_joint_order(urdf_tree)
+            camera_link_hints = args.camera_link_hints
+            if isinstance(camera_link_hints, str):
+                try:
+                    camera_link_hints = json.loads(camera_link_hints)
+                except Exception:
+                    camera_link_hints = {}
+            camera_extrinsics = extract_camera_extrinsics(
+                urdf_tree,
+                camera_link_hints=camera_link_hints or {},
+            )
+
+    fk_calc = None
+    if args.urdf:
+        urdf_path = Path(args.urdf)
+        if not urdf_path.exists():
+            mount_urdf = find_urdf_in_mount_path(urdf_path.name, mount_path="/cos/files")
+            if mount_urdf:
+                urdf_path = Path(mount_urdf)
+        if urdf_path.exists():
+            fk_calc = create_fk_calculator(urdf_path, args.base_frame)
+
+    # TCP frame selection: use user args first; if missing in TF, try auto-detect fallback
+    tcp_frame_left = args.tcp_frame_left
+    tcp_frame_right = args.tcp_frame_right
+    has_left = tf_buffer.has_frame(tcp_frame_left) if tf_buffer else False
+    has_right = tf_buffer.has_frame(tcp_frame_right) if tf_buffer else False
+    if tf_buffer and (not has_left or not has_right):
+        auto_left, auto_right = _auto_detect_tcp_frames(tf_buffer)
+        if not has_left and auto_left:
+            print(f"⚠️  Left TCP frame '{tcp_frame_left}' not found, fallback to '{auto_left}'")
+            tcp_frame_left = auto_left
+            has_left = True
+        if not has_right and auto_right:
+            print(f"⚠️  Right TCP frame '{tcp_frame_right}' not found, fallback to '{auto_right}'")
+            tcp_frame_right = auto_right
+            has_right = True
+    use_tf = (len(tf_timestamps) > 0 and has_left and has_right)
+
+    steps: List[Dict] = []
+    prev_tcp_pos_left = None
+    prev_tcp_pos_right = None
+    prev_tcp_quat_left = None
+    prev_tcp_quat_right = None
+    prev_frames: Dict[str, Tuple[bytes, str]] = {spec.topic: None for spec in [main_spec] + aux_specs}
+
+    def _tcp_from_tf(ts_ns: int, joint_position: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        tcp_pos_left = np.zeros(3, dtype=np.float32)
+        tcp_pos_right = np.zeros(3, dtype=np.float32)
+        tcp_quat_left = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+        tcp_quat_right = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+        if use_tf:
+            try:
+                left = get_tcp_pose_from_tf(tf_buffer, args.base_frame, tcp_frame_left, ts_ns)
+                right = get_tcp_pose_from_tf(tf_buffer, args.base_frame, tcp_frame_right, ts_ns)
+                if left is not None:
+                    tcp_pos_left, tcp_quat_left = left
+                if right is not None:
+                    tcp_pos_right, tcp_quat_right = right
+            except Exception:
+                pass
+        elif fk_calc is not None:
+            try:
+                tcp_pos_left, tcp_quat_left = fk_calc.compute_tcp_pose_left(joint_position, tcp_link=args.tcp_frame_left)
+                tcp_pos_right, tcp_quat_right = fk_calc.compute_tcp_pose_right(joint_position, tcp_link=args.tcp_frame_right)
+            except Exception:
+                pass
+        return tcp_pos_left, tcp_quat_left, tcp_pos_right, tcp_quat_right
+
+    def _encode_image(spec: CameraStreamSpec, step_idx: int) -> Dict:
+        data_list, _, fmt_list = camera_streams.get(spec.topic, (spec, ([], np.array([], np.int64), [])))[1]
+        j = idx_maps.get(spec.topic, np.array([], np.int64))
+        frame_idx = int(j[step_idx]) if len(j) else -1
+        encoded: bytes
+        fmt: str
+        if 0 <= frame_idx < len(data_list):
+            encoded = data_list[frame_idx]
+            fmt = fmt_list[frame_idx] if frame_idx < len(fmt_list) else ("png" if spec.stream_kind == "depth" else "jpeg")
+            fmt_lower = (fmt or "").lower()
+            # Depth/compressedDepth often has padding before PNG signature; strip it but keep original encoding.
+            if ("png" in fmt_lower) or ("compresseddepth" in fmt_lower) or (spec.stream_kind == "depth"):
+                encoded, _ = _strip_png_padding(encoded)
+            if encoded is not None and len(encoded) > 0:
+                prev_frames[spec.topic] = (encoded, fmt)
+        else:
+            if prev_frames[spec.topic] is not None:
+                encoded, fmt = prev_frames[spec.topic]
+            else:
+                dtype = tf.uint16 if spec.stream_kind == "depth" else tf.uint8
+                fmt = "png" if spec.stream_kind == "depth" else "jpeg"
+                encoded = _dummy_image(1 if spec.stream_kind == "depth" else 3, dtype, fmt)
+        bit_depth = _bit_depth(encoded, fmt, spec.stream_kind)
+        return {
+            "image": encoded,
+            "bit_depth": bit_depth,
+            "format": fmt,
+            "camera": spec.camera,
+            "topic": spec.topic,
+            "stream_type": spec.stream_kind,
+        }
+
+    for new_idx, step_idx in enumerate(valid_indices):
+        ts_ns = int(ts_main[step_idx])
+        joint_position = _row(sdr["q"], idx_joint_state, step_idx, 28)
+
+        tcp_pos_left, tcp_quat_left, tcp_pos_right, tcp_quat_right = _tcp_from_tf(ts_ns, joint_position)
+
+        if prev_tcp_pos_left is not None:
+            world_vector_left = (tcp_pos_left - prev_tcp_pos_left).astype(np.float32)
+            rotation_delta_left = compute_rotation_delta(tcp_quat_left, prev_tcp_quat_left)
+        else:
+            world_vector_left = np.zeros(3, dtype=np.float32)
+            rotation_delta_left = np.zeros(3, dtype=np.float32)
+
+        if prev_tcp_pos_right is not None:
+            world_vector_right = (tcp_pos_right - prev_tcp_pos_right).astype(np.float32)
+            rotation_delta_right = compute_rotation_delta(tcp_quat_right, prev_tcp_quat_right)
+        else:
+            world_vector_right = np.zeros(3, dtype=np.float32)
+            rotation_delta_right = np.zeros(3, dtype=np.float32)
+
+        world_vector = world_vector_left
+        rotation_delta = rotation_delta_left
+
+        if eef_type == "leju_claw":
+            eef_pos_raw = _row(ls_pos, idx_ls, step_idx, 2)
+            eef_pos_current = np.zeros(12, dtype=np.float32)
+            eef_pos_current[:2] = eef_pos_raw
+            lc_pos_row = _row(lc_pos, idx_lc, step_idx, 2)
+            lc_vel_row = _row(lc_vel, idx_lc, step_idx, 2)
+            ls_vel_row = _row(ls_vel, idx_ls, step_idx, 2)
+            ls_eff_row = _row(ls_eff, idx_ls, step_idx, 2)
+            action_eef_position = np.concatenate([lc_pos_row, np.zeros(10, dtype=np.float32)])
+            action_eef_velocity = np.concatenate([lc_vel_row, np.zeros(10, dtype=np.float32)])
+            obs_eef_vel = np.concatenate([ls_vel_row, np.zeros(10, dtype=np.float32)])
+            obs_eef_eff = np.concatenate([ls_eff_row, np.zeros(10, dtype=np.float32)])
+        else:
+            eef_pos_current = _row(ds_pos, idx_ds, step_idx, 12)
+            action_eef_position = _row(dx_pos, idx_dx, step_idx, 12)
+            action_eef_velocity = np.zeros(12, dtype=np.float32)
+            obs_eef_vel = _row(ds_vel, idx_ds, step_idx, 12)
+            obs_eef_eff = _row(ds_eff, idx_ds, step_idx, 12)
+
+        is_last = new_idx == len(valid_indices) - 1
+        obs = {
+            "image_primary": _encode_image(main_spec, step_idx),
+            "state": {
+                "joint_position": joint_position,
+                "joint_velocity": _row(sdr["v"], idx_joint_state, step_idx, 28),
+                "joint_torque": _row(sdr["tau"], idx_joint_state, step_idx, 28),
+                "eef_position": eef_pos_current,
+                "eef_velocity": obs_eef_vel,
+                "eef_effort": obs_eef_eff,
+                "tcp_position_left": tcp_pos_left.astype(np.float32),
+                "tcp_position_right": tcp_pos_right.astype(np.float32),
+                "tcp_orientation_left": tcp_quat_left.astype(np.float32),
+                "tcp_orientation_right": tcp_quat_right.astype(np.float32),
+            },
+            "timestamp": ts_ns,
+            "natural_language_instruction": global_instruction,
+            "subtask_language_instruction": step_instruction_for_loop[new_idx] if new_idx < len(step_instruction_for_loop) else "",
+            "camera_extrinsics_json": json.dumps(camera_extrinsics, ensure_ascii=False),
+        }
+        for spec in aux_specs:
+            obs[f"image_aux_{spec.aux_slot}"] = _encode_image(spec, step_idx)
+
+        action = {
+            "agent": {
+                "joint_position": _row(jc["q"], idx_joint_action, step_idx, 28),
+                "joint_velocity": _row(jc["v"], idx_joint_action, step_idx, 28),
+                "joint_torque": _row(jc["tau"], idx_joint_action, step_idx, 28),
+                "eef_position": action_eef_position,
+                "eef_velocity": action_eef_velocity,
+            },
+            "world_vector": world_vector,
+            "rotation_delta": rotation_delta,
+            "world_vector_left": world_vector_left,
+            "world_vector_right": world_vector_right,
+            "rotation_delta_left": rotation_delta_left,
+            "rotation_delta_right": rotation_delta_right,
+            "gripper_closedness_action": np.array([0.0], dtype=np.float32),
+            "terminate_episode": bool(is_last),
+        }
+        steps.append(
+            {
+                "observation": obs,
+                "action": action,
+                "reward": 0.0,
+                "discount": 1.0,
+                "is_first": bool(new_idx == 0),
+                "is_last": bool(is_last),
+                "is_terminal": bool(is_last),
+            }
+        )
+
+        prev_tcp_pos_left = tcp_pos_left.copy()
+        prev_tcp_pos_right = tcp_pos_right.copy()
+        prev_tcp_quat_left = tcp_quat_left.copy()
+        prev_tcp_quat_right = tcp_quat_right.copy()
+
+    episode_metadata = {
+        "episode_id": bag_path.stem,
+        "bag_path": str(bag_path),
+        "eef_type": eef_type,
+        "eef_dim": eef_dim,
+        "timeline": args.timeline,
+        "num_steps": len(steps),
+        "camera_info_json": json.dumps(cam_info_map, ensure_ascii=False),
+        "camera_intrinsics_json": json.dumps(cam_info_map, ensure_ascii=False),
+        "sidecar_json": json.dumps(sidecar, ensure_ascii=False),
+        "camera_extrinsics_json": json.dumps(camera_extrinsics, ensure_ascii=False),
+        "joint_names_json": json.dumps(joint_names, ensure_ascii=False),
+    }
+
+    meta_update = {
+        "camera_info": cam_info_map,
+        "camera_info_by_episode": {bag_path.stem: cam_info_map},
+        "marks_by_step": marks,
+        "sidecar_meta": sidecar,
+        "camera_extrinsics": camera_extrinsics,
+        "camera_extrinsics_by_episode": {bag_path.stem: camera_extrinsics},
+        "joint_names": joint_names,
+        "rgb_topics": _parse_topics(args.rgb_topics),
+        "depth_topics": _parse_topics(args.depth_topics),
+        "eef_type": eef_type,
+        "eef_dim": eef_dim,
+    }
+
+    return steps, episode_metadata, meta_update
+
+
+def write_dataset_info(
+    tfds_dir: Path,
+    split: str,
+    shard_paths: List[Path],
+    base_meta: Dict,
+) -> None:
+    builder = DeliveryOpenxBuilder(data_dir=str(tfds_dir))
+    builder._meta = base_meta
+    info = builder._info()
+
+    shard_lengths = [1 for _ in shard_paths]  # one episode per shard (TFDS expects example count)
+    num_bytes = sum(p.stat().st_size for p in shard_paths)
+    template = naming.ShardedFileTemplate(
+        data_dir=str(tfds_dir),
+        template=f"{split}/{{DATASET}}-{{SPLIT}}.{{FILEFORMAT}}-{{SHARD_X_OF_Y}}",
+        dataset_name=DATASET_NAME,
+        split=split,
+        filetype_suffix="tfrecord",
+    )
+    split_info = tfds.core.SplitInfo(
+        name=split,
+        shard_lengths=shard_lengths,
+        num_bytes=num_bytes,
+        filename_template=template,
+    )
+    info.set_splits(tfds.core.SplitDict([split_info]))
+    info.set_file_format(tfds.core.FileFormat.TFRECORD)
+    # Attach merged per-episode metadata for inspection
+    meta_dict = info.metadata
+    meta_dict["camera_info"] = base_meta.get("camera_info", {})
+    meta_dict["camera_extrinsics"] = base_meta.get("camera_extrinsics", {})
+    meta_dict["camera_info_by_episode"] = base_meta.get("camera_info_by_episode", {})
+    meta_dict["camera_extrinsics_by_episode"] = base_meta.get("camera_extrinsics_by_episode", {})
+    meta_dict["marks_by_episode"] = base_meta.get("marks_by_episode", {})
+    meta_dict["sidecar_by_episode"] = base_meta.get("sidecar_by_episode", {})
+    meta_dict["num_steps_by_episode"] = base_meta.get("num_steps_by_episode", {})
+    info.write_to_directory(str(tfds_dir))
+    # Pretty-print metadata.json for readability
+    meta_path = tfds_dir / "metadata.json"
+    try:
+        meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta_path.write_text(json.dumps(meta_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def process_all(args):
+    input_root = Path(args.input_root)
+    output_root = Path(args.output_dir)
+    split = args.split
+
+    bag_dirs = [p for p in sorted(input_root.iterdir()) if p.is_dir()]
+    if not bag_dirs:
+        raise FileNotFoundError(f"No bag subdirectories found in {input_root}")
+
+    tfds_dir = output_root / DATASET_NAME / TFDS_VERSION
+    train_dir = tfds_dir / split
+    train_dir.mkdir(parents=True, exist_ok=True)
+
+    main_spec, aux_specs = _build_camera_specs(args)
+    base_meta = {
+        "dataset_name": DATASET_NAME,
+        "split": split,
+        "main_rgb_topic": main_spec.topic,
+        "rgb_topics": _parse_topics(args.rgb_topics),
+        "depth_topics": _parse_topics(args.depth_topics),
+        "num_aux_streams": len(aux_specs),
+        "timeline": args.timeline,
+        "camera_info_by_episode": {},
+        "camera_extrinsics_by_episode": {},
+        "marks_by_episode": {},
+        "sidecar_by_episode": {},
+        "num_steps_by_episode": {},
+        "episodes": [],
+    }
+
+    features = None
+    info = None
+    shard_paths: List[Path] = []
+    for idx, bag_dir in enumerate(bag_dirs):
+        print(f"\n=== Processing {bag_dir.name} ({idx + 1}/{len(bag_dirs)}) ===")
+        steps, episode_meta, meta_update = _episode_from_bag(args, bag_dir, main_spec, aux_specs)
+        for key, val in meta_update.items():
+            if key.endswith("_by_episode"):
+                merged = base_meta.get(key, {})
+                merged.update(val)
+                base_meta[key] = merged
+            elif key not in base_meta or not base_meta[key]:
+                base_meta[key] = val
+        base_meta.setdefault("eef_type", episode_meta["eef_type"])
+        base_meta.setdefault("eef_dim", episode_meta["eef_dim"])
+        # Keep a union camera_info/camera_extrinsics for backward-compatible metadata
+        if "camera_info" in meta_update and meta_update["camera_info"]:
+            merged_info = base_meta.get("camera_info", {})
+            merged_info.update(meta_update["camera_info"])
+            base_meta["camera_info"] = merged_info
+        if "camera_extrinsics" in meta_update and meta_update["camera_extrinsics"]:
+            merged_ext = base_meta.get("camera_extrinsics", {})
+            merged_ext.update(meta_update["camera_extrinsics"])
+            base_meta["camera_extrinsics"] = merged_ext
+        # Track per-episode step counts and sidecar/marks
+        base_meta["marks_by_episode"][episode_meta["episode_id"]] = meta_update.get("marks_by_step", [])
+        base_meta["sidecar_by_episode"][episode_meta["episode_id"]] = meta_update.get("sidecar_meta", {})
+        base_meta["num_steps_by_episode"][episode_meta["episode_id"]] = episode_meta.get("num_steps", 0)
+        if features is None or info is None:
+            builder = DeliveryOpenxBuilder(data_dir=str(tfds_dir))
+            builder._meta = base_meta
+            info = builder._info()
+            features = info.features
+
+        example_dict = {"steps": steps, "episode_metadata": episode_meta}
+        shard_name = f"{DATASET_NAME}-{split}.tfrecord-{idx:05d}-of-{len(bag_dirs):05d}"
+        shard_path = train_dir / shard_name
+        with tf.io.TFRecordWriter(str(shard_path)) as writer:
+            writer.write(features.serialize_example(example_dict))
+        shard_paths.append(shard_path)
+        base_meta["episodes"].append({
+            "episode_id": episode_meta["episode_id"],
+            "bag_path": episode_meta.get("bag_path", ""),
+            "num_steps": episode_meta.get("num_steps", 0),
+            "shards": [str(shard_path)],
+        })
+
+    base_meta["shards"] = [str(p) for p in shard_paths]
+    write_dataset_info(tfds_dir, split, shard_paths, base_meta)
+    _ensure_permissions(output_root)
+    print(f"✅ TFDS dataset ready at {tfds_dir}")
+
+
+def build_arg_parser():
+    ap = argparse.ArgumentParser(description="One-pass rosbag -> TFDS (one bag -> one shard)")
+    ap.add_argument("--input_root", type=Path, required=True, help="Root dir containing subdirs with .bag + sidecar .json")
+    ap.add_argument("--output_dir", type=Path, required=True, help="Output root for TFDS dataset")
+    ap.add_argument("--split", default="train", help="TFDS split name")
+    # Pass-through args for parsing
+    ap.add_argument("--main_rgb_topic", default="/cam_h/color/image_raw/compressed")
+    ap.add_argument("--rgb_topics", default="/cam_h/color/image_raw/compressed")
+    ap.add_argument("--depth_topics", default="")
+    ap.add_argument("--camera_info_topics", default="/cam_h/color/camera_info")
+    ap.add_argument("--joint_cmd_topic", default="/joint_cmd")
+    ap.add_argument("--sensors_data_raw_topic", default="/sensors_data_raw")
+    ap.add_argument("--timeline", default="camera")
+    ap.add_argument("--clip_to_marks", action="store_true")
+    ap.add_argument("--eef", default="auto")
+    ap.add_argument("--urdf", default=None)
+    ap.add_argument("--base_frame", default="base_link")
+    ap.add_argument("--tcp_frame_left", default="zarm_l7_end_effector")
+    ap.add_argument("--tcp_frame_right", default="zarm_r7_end_effector")
+    ap.add_argument("--tf_topic", default="/tf")
+    ap.add_argument("--camera_link_hints", default=None, help="JSON dict mapping camera name to link for URDF extrinsics")
+    return ap
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    import time
+
+    start_time = time.time()
+    args = build_arg_parser().parse_args(argv)
+    if isinstance(args.camera_link_hints, str):
+        try:
+            args.camera_link_hints = json.loads(args.camera_link_hints)
+        except Exception:
+            args.camera_link_hints = {}
+    try:
+        process_all(args)
+        elapsed = time.time() - start_time
+        print(f"⏱  Total conversion time: {elapsed:.1f} seconds")
+        return 0
+    except Exception as exc:
+        print(f"❌ Error: {exc}")
+        import traceback
+
+        traceback.print_exc()
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
