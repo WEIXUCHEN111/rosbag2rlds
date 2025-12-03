@@ -178,11 +178,13 @@ def read_tf_from_bag(
             if hasattr(msg, 'transforms'):
                 # TFMessage contains list of TransformStamped
                 for transform in msg.transforms:
-                    timestamp_ns = int(t.to_nsec())
+                    # Use message timestamp (transform.header.stamp) instead of bag write time (t)
+                    # This ensures proper alignment with other sensor data that also uses message timestamps
+                    timestamp_ns = int(transform.header.stamp.to_nsec())
                     tf_buffer.add_transform(transform, timestamp_ns)
                     timestamps.append(timestamp_ns)
                     transform_count += 1
-        
+
         if transform_count > 0:
             print(f"✓ Read {transform_count} TF transforms from '{tf_topic}'")
         else:

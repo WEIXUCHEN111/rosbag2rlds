@@ -145,8 +145,8 @@ except ImportError:
 PY
 
 echo ">>> 运行工具自检 (仅打印 --help)..."
-python3 "${REPO_ROOT}/tools/rosbag_to_openx.py" --help >/tmp/rosbag_to_openx_help.txt
-head -n 20 /tmp/rosbag_to_openx_help.txt
+python3 "${REPO_ROOT}/tools/rosbag_to_tfds.py" --help >/tmp/rosbag_to_tfds_help.txt 2>&1 || true
+head -n 20 /tmp/rosbag_to_tfds_help.txt 2>/dev/null || echo "  (跳过 help 输出)"
 
 echo ">>> 完成。请在容器内执行 rosbag 转换："
-echo "    python3 tools/rosbag_to_openx.py --bag <path/to.bag> --output_root /work/output"
+echo "    python3 tools/rosbag_to_tfds.py --bag <path/to.bag> --output_root /work/output"

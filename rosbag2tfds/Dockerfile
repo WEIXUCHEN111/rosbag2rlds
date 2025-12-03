@@ -16,4 +16,17 @@ RUN chmod +x /work/setup_container.sh && \
     /work/setup_container.sh && \
     rm -rf /var/lib/apt/lists/*
 
+# 复制 tools 目录到 /app/tools
+RUN mkdir -p /app/tools
+COPY tools/*.py /app/tools/
+# 确保 __init__.py 存在（如果不存在则创建）
+RUN touch /app/tools/__init__.py 2>/dev/null || true
+
+# 复制 run.sh 到 /app/run.sh
+COPY tools/run.sh /app/run.sh
+RUN chmod +x /app/run.sh
+
+# 设置 PYTHONPATH，确保可以导入 tools 模块
+ENV PYTHONPATH=/app:$PYTHONPATH
+
 CMD ["/bin/bash"]
