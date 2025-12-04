@@ -220,24 +220,52 @@ echo "输出目录: /cos/outputs"
 echo ""
 
 # 查找 rosbag 文件（在 /cos/files 下）
-BAG_DIR="/cos/files"
-ROSBAG_FILES=$(find "${BAG_DIR}" -name "*.bag" 2>/dev/null)
+COS_FILES_DIR="/cos/files"
+ROSBAG_FILES=$(find "${COS_FILES_DIR}" -name "*.bag" 2>/dev/null)
 ROSBAG_COUNT=$(echo "${ROSBAG_FILES}" | grep -v "^$" | wc -l)
 if [[ $ROSBAG_COUNT -eq 0 ]]; then
   echo "❌ 未在 /cos/files 下找到 .bag 文件"
   exit 1
 fi
 
-# 获取第一个 bag 文件
-ROSBAG_FILE=$(echo "${ROSBAG_FILES}" | head -n1)
-echo "✅ 找到 rosbag 文件: $ROSBAG_FILE"
 echo "📊 发现 $ROSBAG_COUNT 个 rosbag 文件"
 
-# 提取 bag 文件名（不含路径和 .bag 后缀）
-BAG_BASENAME=$(basename "$ROSBAG_FILE" .bag)
-echo "📝 Bag 文件名: $BAG_BASENAME"
-echo ""
+# rosbag_to_tfds.py 期望的目录结构:
+#   input_root/
+#     subdir1/file1.bag + file1.json
+#     subdir2/file2.bag + file2.json
+# 需要创建这种结构
 
+INPUT_ROOT="/tmp/tfds_input"
+rm -rf "$INPUT_ROOT"
+mkdir -p "$INPUT_ROOT"
+
+echo "🔧 准备输入目录结构..."
+for BAG_FILE in $ROSBAG_FILES; do
+  BAG_BASENAME=$(basename "$BAG_FILE" .bag)
+  BAG_PARENT_DIR=$(dirname "$BAG_FILE")
+
+  # 为每个 bag 创建子目录
+  SUBDIR="$INPUT_ROOT/$BAG_BASENAME"
+  mkdir -p "$SUBDIR"
+
+  # 创建软链接到 bag 文件
+  ln -sf "$BAG_FILE" "$SUBDIR/"
+  echo "  ✅ 链接 bag: $BAG_FILE -> $SUBDIR/"
+
+  # 查找并链接同名的 json 文件
+  JSON_FILE="$BAG_PARENT_DIR/${BAG_BASENAME}.json"
+  if [[ -f "$JSON_FILE" ]]; then
+    ln -sf "$JSON_FILE" "$SUBDIR/"
+    echo "  ✅ 链接 json: $JSON_FILE"
+  elif [[ -f "$METADATA_JSON" ]]; then
+    # 使用 metadata.json 作为 sidecar
+    ln -sf "$METADATA_JSON" "$SUBDIR/${BAG_BASENAME}.json"
+    echo "  ✅ 链接 metadata: $METADATA_JSON -> ${BAG_BASENAME}.json"
+  fi
+done
+
+echo ""
 echo "开始执行 ROSbag 转换..."
 START_TIME=$(date +%s)
 
@@ -256,41 +284,32 @@ else
   ROSBAG_TO_OPENX_SCRIPT="tools/rosbag_to_tfds.py"
 fi
 
+# rosbag_to_tfds.py 期望:
+#   --input_root: 包含子目录的根目录，每个子目录有 .bag 和 .json
+#   --output_dir: 输出 TFDS 的目录
 ARGS=(
   "python3" "$ROSBAG_TO_OPENX_SCRIPT"
-  "--bag" "$ROSBAG_FILE"
-  "--output_root" "$OUTPUT_ROOT"
+  "--input_root" "$INPUT_ROOT"
+  "--output_dir" "$OUTPUT_ROOT"
 )
 
-# 添加 sidecar metadata（优先使用 metadata.json，否则使用与 bag 同名的 .json）
-SIDECAR_JSON=""
+# sidecar metadata 已在上面创建目录结构时处理
+# 检查是否有 metadata，决定是否启用 --clip_to_marks
 if [[ -f "$METADATA_JSON" ]]; then
-  SIDECAR_JSON="$METADATA_JSON"
-  echo "✅ 使用 metadata.json 作为 sidecar metadata"
-elif [[ -f "$BAG_DIR/${BAG_BASENAME}.json" ]]; then
-  SIDECAR_JSON="$BAG_DIR/${BAG_BASENAME}.json"
-  echo "✅ 使用与 bag 同名的 JSON 文件: $SIDECAR_JSON"
-fi
-
-if [[ -n "$SIDECAR_JSON" ]]; then
-  ARGS+=("--sidecar" "$SIDECAR_JSON")
-  # 添加 --clip_to_marks 参数（注意：下划线，不是连字符）
   ARGS+=("--clip_to_marks")
   echo "✅ 启用 --clip_to_marks 参数"
-else
-  echo "⚠️ 未找到 sidecar JSON 文件，将不使用 --clip_to_marks"
 fi
 
 # 添加 URDF 路径（如果存在，会在 /cos/files 下查找）
 if [[ -n "${URDF_PATH:-}" ]]; then
   ARGS+=("--urdf" "$URDF_PATH")
   echo "✅ 设置 URDF 路径: $URDF_PATH"
-elif [[ -f "$BAG_DIR/biped_s49/urdf/biped_s49.urdf" ]]; then
-  ARGS+=("--urdf" "$BAG_DIR/biped_s49/urdf/biped_s49.urdf")
-  echo "✅ 使用默认 URDF 路径: $BAG_DIR/biped_s49/urdf/biped_s49.urdf"
+elif [[ -f "$COS_FILES_DIR/biped_s49/urdf/biped_s49.urdf" ]]; then
+  ARGS+=("--urdf" "$COS_FILES_DIR/biped_s49/urdf/biped_s49.urdf")
+  echo "✅ 使用默认 URDF 路径: $COS_FILES_DIR/biped_s49/urdf/biped_s49.urdf"
 else
   # 尝试在 /cos/files 下查找 URDF
-  URDF_FILE=$(find "$BAG_DIR" -name "*.urdf" -type f 2>/dev/null | head -n1)
+  URDF_FILE=$(find "$COS_FILES_DIR" -name "*.urdf" -type f 2>/dev/null | head -n1)
   if [[ -n "$URDF_FILE" ]]; then
     ARGS+=("--urdf" "$URDF_FILE")
     echo "✅ 找到 URDF 文件: $URDF_FILE"
@@ -310,20 +329,14 @@ EEF_TYPE="${eef_type:-auto}"
 ARGS+=("--eef" "$EEF_TYPE")
 echo "✅ 设置 --eef $EEF_TYPE"
 
-# compress
-COMPRESS="${compress:-none}"
-ARGS+=("--compress" "$COMPRESS")
-echo "✅ 设置 --compress $COMPRESS"
-
-# dataset_name
-DATASET_NAME="${dataset_name:-delivery_openx}"
-ARGS+=("--dataset_name" "$DATASET_NAME")
-echo "✅ 设置 --dataset_name $DATASET_NAME"
-
 # split
 SPLIT="${split:-train}"
 ARGS+=("--split" "$SPLIT")
 echo "✅ 设置 --split $SPLIT"
+
+# dataset_name (仅用于后续合并，不传给 rosbag_to_tfds.py)
+DATASET_NAME="${dataset_name:-delivery_openx}"
+echo "📝 数据集名称: $DATASET_NAME (用于后续合并)"
 
 # 相机相关参数（使用环境变量或默认值）
 # main_rgb_topic

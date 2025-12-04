@@ -23,7 +23,18 @@ apt-get install -y --no-install-recommends \
   wget \
   python3-pip \
   python3-venv \
-  build-essential
+  build-essential \
+  jq
+
+echo ">>> 安装 cocli (CoScene CLI)..."
+# 下载并安装 cocli
+if ! command -v cocli &> /dev/null; then
+  curl -fsSL https://download.coscene.cn/cocli/install.sh | sh || {
+    echo "⚠️ cocli 安装失败，某些功能可能不可用"
+  }
+else
+  echo "✓ cocli 已安装"
+fi
 
 echo ">>> 安装 Drake 库 (用于 Forward Kinematics 计算)..."
 # 尝试通过 APT 安装 Drake（推荐方式）
@@ -79,12 +90,14 @@ else
 fi
 
 echo ">>> 升级 pip 并修复 numpy/scipy 版本..."
-python3 -m pip install --upgrade pip
-python3 -m pip install --no-cache-dir "numpy<2" "scipy<1.11"
+# 使用清华镜像源加速
+PIP_MIRROR="-i https://pypi.tuna.tsinghua.edu.cn/simple --trusted-host pypi.tuna.tsinghua.edu.cn"
+python3 -m pip install --upgrade pip $PIP_MIRROR
+python3 -m pip install --no-cache-dir $PIP_MIRROR "numpy<2" "scipy<1.11"
 
 echo ">>> 安装 TensorFlow / TFDS / RLDS 等 Python 依赖..."
-# 先尝试从清华镜像安装，如果失败则从官方 PyPI 安装
-if ! python3 -m pip install --no-cache-dir --default-timeout=600 \
+# 使用清华镜像源安装
+python3 -m pip install --no-cache-dir --default-timeout=600 $PIP_MIRROR \
   tensorflow==2.13.* \
   tensorflow-datasets>=4.9.0 \
   "apache-beam[gcp]==2.54.0" \
@@ -96,26 +109,10 @@ if ! python3 -m pip install --no-cache-dir --default-timeout=600 \
   matplotlib \
   "protobuf<4.22" \
   pyarrow \
-  pydot; then
-  echo "⚠️  清华镜像安装失败，尝试使用官方 PyPI..."
-  python3 -m pip install --no-cache-dir --default-timeout=600 \
-    --index-url https://pypi.org/simple \
-    tensorflow==2.13.* \
-    tensorflow-datasets>=4.9.0 \
-    "apache-beam[gcp]==2.54.0" \
-    "dm-reverb[tensorflow]" \
-    rlds \
-    absl-py \
-    pillow \
-    opencv-python \
-    matplotlib \
-    "protobuf<4.22" \
-    pyarrow \
-    pydot
-fi
+  pydot
 
 if [[ -f "${REPO_ROOT}/delivery-dataset-demo/requirements.txt" ]]; then
-  python3 -m pip install --no-cache-dir -r "${REPO_ROOT}/delivery-dataset-demo/requirements.txt"
+  python3 -m pip install --no-cache-dir $PIP_MIRROR -r "${REPO_ROOT}/delivery-dataset-demo/requirements.txt"
 fi
 
 echo ">>> 校验 Python 运行环境..."
