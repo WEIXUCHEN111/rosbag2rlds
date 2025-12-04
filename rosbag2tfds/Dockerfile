@@ -34,6 +34,6 @@ COPY tools/run.sh /app/run.sh
 RUN chmod +x /app/run.sh
 
 # 设置 PYTHONPATH，确保可以导入 tools 模块
-ENV PYTHONPATH=/app:$PYTHONPATH
+ENV PYTHONPATH=/app${PYTHONPATH:+:$PYTHONPATH}
 
 CMD ["/bin/bash"]

@@ -68,7 +68,7 @@ from tools.synchronization import build_alignments_batch
 from tools.rosbag_reader import read_all_topics
 from tools.urdf_utils import extract_camera_extrinsics, extract_joint_order, load_urdf
 from tools.drake_fk_utils import create_fk_calculator
-from tools.tf_reader import read_tf_from_bag, get_tcp_pose_from_tf, find_urdf_in_mount_path
+from tools.tf_reader import read_tf_from_bag, get_tcp_pose_from_tf, get_camera_extrinsics_from_tf, find_urdf_in_mount_path
 from tools.tfds_builder_delivery_openx import (
     DeliveryOpenxBuilder,
     _infer_png_bit_depth,
@@ -393,6 +393,16 @@ def _episode_from_bag(
 
     camera_extrinsics = {}
     joint_names: List[str] = []
+    # Parse camera_link_hints once (used for both URDF and TF)
+    camera_link_hints = args.camera_link_hints
+    if isinstance(camera_link_hints, str):
+        try:
+            camera_link_hints = json.loads(camera_link_hints)
+        except Exception:
+            camera_link_hints = {}
+    if not isinstance(camera_link_hints, dict):
+        camera_link_hints = {}
+    
     if args.urdf:
         urdf_path = Path(args.urdf)
         if not urdf_path.exists():
@@ -402,12 +412,6 @@ def _episode_from_bag(
         if urdf_path.exists():
             urdf_tree = load_urdf(urdf_path)
             joint_names = extract_joint_order(urdf_tree)
-            camera_link_hints = args.camera_link_hints
-            if isinstance(camera_link_hints, str):
-                try:
-                    camera_link_hints = json.loads(camera_link_hints)
-                except Exception:
-                    camera_link_hints = {}
             camera_extrinsics = extract_camera_extrinsics(
                 urdf_tree,
                 camera_link_hints=camera_link_hints or {},
@@ -446,6 +450,12 @@ def _episode_from_bag(
     prev_tcp_quat_left = None
     prev_tcp_quat_right = None
     prev_frames: Dict[str, Tuple[bytes, str]] = {spec.topic: None for spec in [main_spec] + aux_specs}
+    # Track final camera extrinsics (from TF or URDF) for metadata
+    final_camera_extrinsics = camera_extrinsics
+    final_camera_extrinsics_extracted = False
+    # Cache bit_depth results to avoid repeated PNG header parsing
+    # Key: (encoded_bytes, fmt, stream_kind) - all parameters that affect bit_depth calculation
+    bit_depth_cache: Dict[Tuple[bytes, str, str], int] = {}
 
     def _tcp_from_tf(ts_ns: int, joint_position: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         tcp_pos_left = np.zeros(3, dtype=np.float32)
@@ -492,7 +502,14 @@ def _episode_from_bag(
                 dtype = tf.uint16 if spec.stream_kind == "depth" else tf.uint8
                 fmt = "png" if spec.stream_kind == "depth" else "jpeg"
                 encoded = _dummy_image(1 if spec.stream_kind == "depth" else 3, dtype, fmt)
-        bit_depth = _bit_depth(encoded, fmt, spec.stream_kind)
+        
+        # Cache bit_depth to avoid repeated PNG header parsing for the same image
+        # Include stream_kind in cache key since it affects the calculation
+        cache_key = (encoded, fmt, spec.stream_kind)
+        if cache_key not in bit_depth_cache:
+            bit_depth_cache[cache_key] = _bit_depth(encoded, fmt, spec.stream_kind)
+        bit_depth = bit_depth_cache[cache_key]
+        
         return {
             "image": encoded,
             "bit_depth": bit_depth,
@@ -545,6 +562,45 @@ def _episode_from_bag(
             obs_eef_eff = _row(ds_eff, idx_ds, step_idx, 12)
 
         is_last = new_idx == len(valid_indices) - 1
+        
+        # Get camera extrinsics dynamically from TF if available (each step)
+        # Priority: 1) TF (dynamic), 2) URDF (static fallback)
+        camera_extrinsics_current = None
+        if use_tf and camera_link_hints:
+            camera_extrinsics_from_tf = {}
+            for camera_name, camera_frame in camera_link_hints.items():
+                try:
+                    extrinsics = get_camera_extrinsics_from_tf(
+                        tf_buffer, args.base_frame, camera_frame, ts_ns
+                    )
+                    if extrinsics is not None:
+                        camera_extrinsics_from_tf[camera_name] = extrinsics
+                except Exception as e:
+                    # Fallback to URDF for this camera if TF fails
+                    if camera_name in camera_extrinsics:
+                        camera_extrinsics_from_tf[camera_name] = camera_extrinsics[camera_name]
+                    elif new_idx < 3:  # Only print warning for first few steps
+                        print(f"Warning: Failed to get extrinsics for {camera_name} ({camera_frame}) from TF: {e}")
+            
+            if camera_extrinsics_from_tf:
+                camera_extrinsics_current = camera_extrinsics_from_tf
+                # Update final camera extrinsics for metadata (use first successful TF values)
+                # Try multiple steps until we successfully extract extrinsics (TF may not be available at first step)
+                if not final_camera_extrinsics_extracted:
+                    final_camera_extrinsics = camera_extrinsics_from_tf.copy()
+                    final_camera_extrinsics_extracted = True
+        else:
+            # Use URDF extrinsics as fallback (static)
+            if camera_extrinsics:
+                camera_extrinsics_current = camera_extrinsics
+        
+        # Use current step's extrinsics, or fallback to URDF, or empty dict
+        if camera_extrinsics_current:
+            camera_extrinsics_json_str = json.dumps(camera_extrinsics_current, ensure_ascii=False)
+        else:
+            # Fallback to URDF or empty
+            camera_extrinsics_json_str = json.dumps(camera_extrinsics, ensure_ascii=False)
+        
         obs = {
             "image_primary": _encode_image(main_spec, step_idx),
             "state": {
@@ -562,7 +618,7 @@ def _episode_from_bag(
             "timestamp": ts_ns,
             "natural_language_instruction": global_instruction,
             "subtask_language_instruction": step_instruction_for_loop[new_idx] if new_idx < len(step_instruction_for_loop) else "",
-            "camera_extrinsics_json": json.dumps(camera_extrinsics, ensure_ascii=False),
+            "camera_extrinsics_json": camera_extrinsics_json_str,
         }
         for spec in aux_specs:
             obs[f"image_aux_{spec.aux_slot}"] = _encode_image(spec, step_idx)
@@ -611,7 +667,7 @@ def _episode_from_bag(
         "camera_info_json": json.dumps(cam_info_map, ensure_ascii=False),
         "camera_intrinsics_json": json.dumps(cam_info_map, ensure_ascii=False),
         "sidecar_json": json.dumps(sidecar, ensure_ascii=False),
-        "camera_extrinsics_json": json.dumps(camera_extrinsics, ensure_ascii=False),
+        "camera_extrinsics_json": json.dumps(final_camera_extrinsics, ensure_ascii=False),
         "joint_names_json": json.dumps(joint_names, ensure_ascii=False),
     }
 
@@ -620,8 +676,8 @@ def _episode_from_bag(
         "camera_info_by_episode": {bag_path.stem: cam_info_map},
         "marks_by_step": marks,
         "sidecar_meta": sidecar,
-        "camera_extrinsics": camera_extrinsics,
-        "camera_extrinsics_by_episode": {bag_path.stem: camera_extrinsics},
+        "camera_extrinsics": final_camera_extrinsics,  # Use final value (from TF or URDF)
+        "camera_extrinsics_by_episode": {bag_path.stem: final_camera_extrinsics},  # Use final value (from TF or URDF)
         "joint_names": joint_names,
         "rgb_topics": _parse_topics(args.rgb_topics),
         "depth_topics": _parse_topics(args.depth_topics),

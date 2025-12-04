@@ -90,13 +90,44 @@ else
 fi
 
 echo ">>> 升级 pip 并修复 numpy/scipy 版本..."
-# 使用清华镜像源加速
-PIP_MIRROR="-i https://pypi.tuna.tsinghua.edu.cn/simple --trusted-host pypi.tuna.tsinghua.edu.cn"
-python3 -m pip install --upgrade pip $PIP_MIRROR
+# 尝试多个镜像源，如果失败则回退
+PIP_MIRRORS=(
+  "-i https://pypi.tuna.tsinghua.edu.cn/simple --trusted-host pypi.tuna.tsinghua.edu.cn"
+  "-i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com"
+  "-i https://pypi.douban.com/simple/ --trusted-host pypi.douban.com"
+)
+
+PIP_MIRROR=""
+for mirror in "${PIP_MIRRORS[@]}"; do
+  echo "  尝试使用镜像源: $mirror"
+  if python3 -m pip install --upgrade pip $mirror 2>&1 | tee /tmp/pip_upgrade.log; then
+    PIP_MIRROR="$mirror"
+    echo "  ✓ 镜像源可用"
+    break
+  else
+    echo "  ⚠ 镜像源失败，尝试下一个..."
+    sleep 1
+  fi
+done
+
+# 如果所有镜像源都失败，使用官方源
+if [[ -z "$PIP_MIRROR" ]]; then
+  echo "  ⚠ 所有镜像源都失败，使用官方 PyPI 源..."
+  PIP_MIRROR=""
+  python3 -m pip install --upgrade pip || {
+    echo "  ❌ pip 升级失败，但继续执行..."
+  }
+fi
+
 python3 -m pip install --no-cache-dir $PIP_MIRROR "numpy<2" "scipy<1.11"
 
 echo ">>> 安装 TensorFlow / TFDS / RLDS 等 Python 依赖..."
-# 使用清华镜像源安装
+# 使用已选定的镜像源安装
+if [[ -n "$PIP_MIRROR" ]]; then
+  echo "  使用镜像源: $PIP_MIRROR"
+else
+  echo "  使用官方 PyPI 源"
+fi
 python3 -m pip install --no-cache-dir --default-timeout=600 $PIP_MIRROR \
   tensorflow==2.13.* \
   tensorflow-datasets>=4.9.0 \

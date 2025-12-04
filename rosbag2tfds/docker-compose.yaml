@@ -2,7 +2,7 @@ version: "3.9"
 
 services:
   ros1-noetic:
-    image: cr.coscene.cn/leju-gym/lejutfds:latest
+    image: cr.coscene.cn/leju-gym/lejurlds:latest
     build:
       context: .
       dockerfile: Dockerfile

@@ -192,6 +192,22 @@ class DeliveryOpenxBuilder(tfds.core.GeneratorBasedBuilder):
     }
 
     def __init__(self, **kwargs):
+        # CRITICAL: Disable GCS access BEFORE super().__init__() to avoid 872s timeout
+        # This prevents TFDS from trying to check GCS for dataset_info.json
+        try:
+            from tensorflow_datasets.core.utils import gcs_utils
+            # Force-disable GCS access at runtime (covers all TFDS versions)
+            if hasattr(gcs_utils, "gcs_disabled"):
+                gcs_utils.gcs_disabled = True
+            if hasattr(gcs_utils, "is_gcs_disabled"):
+                gcs_utils.is_gcs_disabled = lambda: True
+            if hasattr(gcs_utils, "_is_gcs_disabled"):
+                gcs_utils._is_gcs_disabled = True
+            if hasattr(gcs_utils, "is_dataset_on_gcs"):
+                gcs_utils.is_dataset_on_gcs = lambda *_, **__: False
+        except Exception:
+            pass  # Silently fail if gcs_utils is not available
+        
         # CRITICAL: Store source_dir BEFORE super().__init__() because TFDS may modify it
         # source_dir is where the actual TFRecord files and rlds_metadata.json are located
         self._source_dir = kwargs.pop("source_dir", None)
