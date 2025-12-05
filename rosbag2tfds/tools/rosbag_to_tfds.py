@@ -16,9 +16,49 @@ import argparse
 import json
 import os
 import sys
+import traceback
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Any, Callable
+
+# ============================================================================
+# GCS/Google 访问监控系统
+# ============================================================================
+
+def _log_gcs_access(func_name: str, *args, **kwargs):
+    """记录所有GCS/Google远程访问尝试"""
+    import traceback
+    timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    
+    # 获取调用栈（跳过当前函数和log函数本身）
+    stack = traceback.extract_stack()
+    caller_info = []
+    for frame in stack[-5:-1]:  # 只显示最近4层调用栈
+        caller_info.append(f"  {frame.filename}:{frame.lineno} in {frame.name}")
+    
+    print(f"\n{'='*80}", file=sys.stderr)
+    print(f"⚠️  [GCS ACCESS DETECTED] {timestamp}", file=sys.stderr)
+    print(f"   Function: {func_name}", file=sys.stderr)
+    if args:
+        print(f"   Args: {args}", file=sys.stderr)
+    if kwargs:
+        print(f"   Kwargs: {kwargs}", file=sys.stderr)
+    print(f"   Call stack:", file=sys.stderr)
+    print("\n".join(caller_info), file=sys.stderr)
+    print(f"{'='*80}\n", file=sys.stderr)
+    sys.stderr.flush()
+
+def _wrap_with_logging(original_func: Callable, func_name: str) -> Callable:
+    """包装函数以记录所有调用"""
+    def wrapped(*args, **kwargs):
+        _log_gcs_access(func_name, *args, **kwargs)
+        try:
+            return original_func(*args, **kwargs)
+        except Exception as e:
+            print(f"   ❌ Exception in {func_name}: {e}", file=sys.stderr)
+            raise
+    return wrapped
 
 # Force offline TFDS/GCS and silence cloud auth before importing TF/TFDS
 os.environ.setdefault("TFDS_DISABLE_DOWNLOAD", "1")
@@ -42,11 +82,25 @@ def _disable_google_auth_http():
     """Monkey-patch google-auth to skip any metadata/GCE probing."""
     try:
         import google.auth.compute_engine._metadata as _metadata  # type: ignore
-        _metadata.ping = lambda *args, **kwargs: False
-        _metadata.get = lambda *args, **kwargs: None
+        
+        # 保存原始函数以便监控
+        original_ping = _metadata.ping
+        original_get = _metadata.get
+        
+        def logged_ping(*args, **kwargs):
+            _log_gcs_access("google.auth.compute_engine._metadata.ping", *args, **kwargs)
+            return False
+        
+        def logged_get(*args, **kwargs):
+            _log_gcs_access("google.auth.compute_engine._metadata.get", *args, **kwargs)
+            return None
+        
+        _metadata.ping = logged_ping
+        _metadata.get = logged_get
         _metadata._GCE_METADATA_ROOT = "http://0.0.0.0"
-    except Exception:
-        pass
+        print("✅ Google Auth metadata access monitoring enabled", file=sys.stderr)
+    except Exception as e:
+        print(f"⚠️  Failed to setup google-auth monitoring: {e}", file=sys.stderr)
 
 _disable_google_auth_http()
 
@@ -54,6 +108,111 @@ import numpy as np
 import tensorflow as tf
 import tensorflow_datasets as tfds
 from tensorflow_datasets.core import naming
+
+# Monitor TensorFlow GCS file system access
+try:
+    # Monitor tf.io.gfile operations on GCS paths
+    original_gfile_exists = tf.io.gfile.exists
+    original_gfile_listdir = tf.io.gfile.listdir
+    original_gfile_glob = tf.io.gfile.glob
+    original_gfile_stat = tf.io.gfile.stat
+    original_gfile_open = tf.io.gfile.GFile.__init__
+    
+    def logged_gfile_exists(path):
+        if isinstance(path, str) and path.startswith('gs://'):
+            _log_gcs_access("tf.io.gfile.exists", path=path)
+            return False
+        return original_gfile_exists(path)
+    
+    def logged_gfile_listdir(path):
+        if isinstance(path, str) and path.startswith('gs://'):
+            _log_gcs_access("tf.io.gfile.listdir", path=path)
+            return []
+        return original_gfile_listdir(path)
+    
+    def logged_gfile_glob(pattern):
+        if isinstance(pattern, str) and pattern.startswith('gs://'):
+            _log_gcs_access("tf.io.gfile.glob", pattern=pattern)
+            return []
+        return original_gfile_glob(pattern)
+    
+    def logged_gfile_stat(path):
+        if isinstance(path, str) and path.startswith('gs://'):
+            _log_gcs_access("tf.io.gfile.stat", path=path)
+            raise FileNotFoundError(f"GCS path blocked: {path}")
+        return original_gfile_stat(path)
+    
+    def logged_gfile_open(self, name, mode='r'):
+        if isinstance(name, str) and name.startswith('gs://'):
+            _log_gcs_access("tf.io.gfile.GFile.__init__", path=name, mode=mode)
+            raise FileNotFoundError(f"GCS path blocked: {name}")
+        return original_gfile_open(self, name, mode)
+    
+    tf.io.gfile.exists = logged_gfile_exists
+    tf.io.gfile.listdir = logged_gfile_listdir
+    tf.io.gfile.glob = logged_gfile_glob
+    tf.io.gfile.stat = logged_gfile_stat
+    tf.io.gfile.GFile.__init__ = logged_gfile_open
+    print("✅ TensorFlow GCS file system monitoring enabled", file=sys.stderr)
+except Exception as e:
+    print(f"⚠️  Failed to setup TensorFlow GCS monitoring: {e}", file=sys.stderr)
+
+# CRITICAL: Disable GCS access at module level BEFORE any TFDS operations
+# This ensures GCS is disabled even if DeliveryOpenxBuilder is not used
+# Also monitor all GCS access attempts
+try:
+    from tensorflow_datasets.core.utils import gcs_utils
+    # Force-disable GCS access at module level
+    if hasattr(gcs_utils, "gcs_disabled"):
+        gcs_utils.gcs_disabled = True
+    if hasattr(gcs_utils, "is_gcs_disabled"):
+        original_is_gcs_disabled = gcs_utils.is_gcs_disabled
+        def logged_is_gcs_disabled():
+            result = original_is_gcs_disabled() if callable(original_is_gcs_disabled) else True
+            if not result:
+                _log_gcs_access("gcs_utils.is_gcs_disabled")
+            return True  # Always return True (disabled)
+        gcs_utils.is_gcs_disabled = logged_is_gcs_disabled
+    if hasattr(gcs_utils, "_is_gcs_disabled"):
+        gcs_utils._is_gcs_disabled = True
+    if hasattr(gcs_utils, "is_dataset_on_gcs"):
+        original_is_dataset_on_gcs = gcs_utils.is_dataset_on_gcs
+        def logged_is_dataset_on_gcs(*args, **kwargs):
+            _log_gcs_access("gcs_utils.is_dataset_on_gcs", *args, **kwargs)
+            return False  # Always return False (not on GCS)
+        gcs_utils.is_dataset_on_gcs = logged_is_dataset_on_gcs
+    # CRITICAL: Also disable gcs_dataset_info_files to prevent initialize_from_bucket() from accessing GCS
+    if hasattr(gcs_utils, "gcs_dataset_info_files"):
+        original_gcs_dataset_info_files = gcs_utils.gcs_dataset_info_files
+        def logged_gcs_dataset_info_files(*args, **kwargs):
+            _log_gcs_access("gcs_utils.gcs_dataset_info_files", *args, **kwargs)
+            return None  # Return None to indicate no files
+        gcs_utils.gcs_dataset_info_files = logged_gcs_dataset_info_files
+    if hasattr(gcs_utils, "gcs_dataset_info_path"):
+        original_gcs_dataset_info_path = gcs_utils.gcs_dataset_info_path
+        def logged_gcs_dataset_info_path(*args, **kwargs):
+            _log_gcs_access("gcs_utils.gcs_dataset_info_path", *args, **kwargs)
+            return None  # Return None to indicate no path
+        gcs_utils.gcs_dataset_info_path = logged_gcs_dataset_info_path
+    # Disable exists() check for GCS paths
+    if hasattr(gcs_utils, "exists"):
+        original_exists = gcs_utils.exists
+        def logged_exists(path):
+            # If path is a GCS path (starts with gs://), log and return False immediately
+            path_str = str(path) if hasattr(path, '__str__') else path
+            if isinstance(path_str, str) and path_str.startswith('gs://'):
+                _log_gcs_access("gcs_utils.exists", path=path_str)
+                return False
+            # For non-GCS paths, use original behavior (but still safe)
+            try:
+                return original_exists(path)
+            except Exception as e:
+                _log_gcs_access("gcs_utils.exists (exception)", path=path_str, error=str(e))
+                return False
+        gcs_utils.exists = logged_exists
+    print("✅ TFDS GCS access monitoring enabled", file=sys.stderr)
+except Exception as e:
+    print(f"⚠️  Failed to setup TFDS GCS monitoring: {e}", file=sys.stderr)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -694,6 +853,21 @@ def write_dataset_info(
     shard_paths: List[Path],
     base_meta: Dict,
 ) -> None:
+    # CRITICAL: Create a minimal dataset_info.json BEFORE creating DeliveryOpenxBuilder
+    # This prevents TFDS from calling initialize_from_bucket() which would try to access GCS
+    # TFDS checks: if dataset_info.json exists -> read from local, else -> call initialize_from_bucket()
+    dataset_info_path = tfds_dir / "dataset_info.json"
+    if not dataset_info_path.exists():
+        # Create minimal valid dataset_info.json to prevent GCS access
+        minimal_info = {
+            "name": DATASET_NAME,
+            "version": TFDS_VERSION,
+            "description": "Temporary dataset_info.json to prevent GCS access",
+            "features": {},  # Will be populated by builder._info()
+        }
+        dataset_info_path.write_text(json.dumps(minimal_info, indent=2), encoding="utf-8")
+        print(f"✅ Created minimal dataset_info.json to prevent GCS access", file=sys.stderr)
+    
     builder = DeliveryOpenxBuilder(data_dir=str(tfds_dir))
     builder._meta = base_meta
     info = builder._info()
@@ -843,6 +1017,14 @@ def build_arg_parser():
 
 def main(argv: Optional[List[str]] = None) -> int:
     import time
+
+    # Print GCS monitoring status
+    print("\n" + "="*80, file=sys.stderr)
+    print("🔍 GCS/Google Remote Access Monitoring ENABLED", file=sys.stderr)
+    print("   All attempts to access GCS, Google Cloud, or Google Auth will be logged", file=sys.stderr)
+    print("   Look for '⚠️  [GCS ACCESS DETECTED]' messages in stderr", file=sys.stderr)
+    print("="*80 + "\n", file=sys.stderr)
+    sys.stderr.flush()
 
     start_time = time.time()
     args = build_arg_parser().parse_args(argv)

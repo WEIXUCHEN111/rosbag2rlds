@@ -14,12 +14,42 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
+import time
+import traceback
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import tensorflow as tf
 import tensorflow_datasets as tfds
+
+
+# ============================================================================
+# GCS/Google 访问监控系统（与rosbag_to_tfds.py共享）
+# ============================================================================
+
+def _log_gcs_access(func_name: str, *args, **kwargs):
+    """记录所有GCS/Google远程访问尝试"""
+    timestamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    
+    # 获取调用栈（跳过当前函数和log函数本身）
+    stack = traceback.extract_stack()
+    caller_info = []
+    for frame in stack[-5:-1]:  # 只显示最近4层调用栈
+        caller_info.append(f"  {frame.filename}:{frame.lineno} in {frame.name}")
+    
+    print(f"\n{'='*80}", file=sys.stderr)
+    print(f"⚠️  [GCS ACCESS DETECTED] {timestamp}", file=sys.stderr)
+    print(f"   Function: {func_name}", file=sys.stderr)
+    if args:
+        print(f"   Args: {args}", file=sys.stderr)
+    if kwargs:
+        print(f"   Kwargs: {kwargs}", file=sys.stderr)
+    print(f"   Call stack:", file=sys.stderr)
+    print("\n".join(caller_info), file=sys.stderr)
+    print(f"{'='*80}\n", file=sys.stderr)
+    sys.stderr.flush()
 
 
 MAX_AUX_STREAMS = 8
@@ -194,19 +224,77 @@ class DeliveryOpenxBuilder(tfds.core.GeneratorBasedBuilder):
     def __init__(self, **kwargs):
         # CRITICAL: Disable GCS access BEFORE super().__init__() to avoid 872s timeout
         # This prevents TFDS from trying to check GCS for dataset_info.json
+        # MUST patch DatasetInfo.initialize_from_bucket BEFORE super().__init__() creates DatasetInfo
         try:
             from tensorflow_datasets.core.utils import gcs_utils
+            from tensorflow_datasets.core import dataset_info
+            
+            # CRITICAL: Patch DatasetInfo.initialize_from_bucket BEFORE super().__init__()
+            # This is called during DatasetInfo.__init__ which happens in super().__init__()
+            if hasattr(dataset_info.DatasetInfo, "initialize_from_bucket"):
+                original_init_from_bucket = dataset_info.DatasetInfo.initialize_from_bucket
+                def logged_initialize_from_bucket(self):
+                    dataset_name = getattr(self, 'full_name', 'unknown')
+                    _log_gcs_access("DatasetInfo.initialize_from_bucket (in DeliveryOpenxBuilder.__init__)", 
+                                  dataset_name=dataset_name)
+                    # Don't call original - just return None to prevent GCS access
+                    # This prevents the actual GCS network request
+                    print(f"   ✅ GCS access BLOCKED for dataset '{dataset_name}' - returning immediately without network call", file=sys.stderr)
+                    return None
+                dataset_info.DatasetInfo.initialize_from_bucket = logged_initialize_from_bucket
+                print("✅ DeliveryOpenxBuilder: DatasetInfo.initialize_from_bucket patched BEFORE super().__init__()", file=sys.stderr)
+            
             # Force-disable GCS access at runtime (covers all TFDS versions)
             if hasattr(gcs_utils, "gcs_disabled"):
                 gcs_utils.gcs_disabled = True
             if hasattr(gcs_utils, "is_gcs_disabled"):
-                gcs_utils.is_gcs_disabled = lambda: True
+                original_is_gcs_disabled = gcs_utils.is_gcs_disabled
+                def logged_is_gcs_disabled():
+                    result = original_is_gcs_disabled() if callable(original_is_gcs_disabled) else True
+                    if not result:
+                        _log_gcs_access("gcs_utils.is_gcs_disabled (in DeliveryOpenxBuilder.__init__)")
+                    return True  # Always return True (disabled)
+                gcs_utils.is_gcs_disabled = logged_is_gcs_disabled
             if hasattr(gcs_utils, "_is_gcs_disabled"):
                 gcs_utils._is_gcs_disabled = True
             if hasattr(gcs_utils, "is_dataset_on_gcs"):
-                gcs_utils.is_dataset_on_gcs = lambda *_, **__: False
-        except Exception:
-            pass  # Silently fail if gcs_utils is not available
+                original_is_dataset_on_gcs = gcs_utils.is_dataset_on_gcs
+                def logged_is_dataset_on_gcs(*args, **kwargs):
+                    _log_gcs_access("gcs_utils.is_dataset_on_gcs (in DeliveryOpenxBuilder.__init__)", *args, **kwargs)
+                    return False  # Always return False (not on GCS)
+                gcs_utils.is_dataset_on_gcs = logged_is_dataset_on_gcs
+            # CRITICAL: Also disable gcs_dataset_info_files to prevent initialize_from_bucket() from accessing GCS
+            if hasattr(gcs_utils, "gcs_dataset_info_files"):
+                original_gcs_dataset_info_files = gcs_utils.gcs_dataset_info_files
+                def logged_gcs_dataset_info_files(*args, **kwargs):
+                    _log_gcs_access("gcs_utils.gcs_dataset_info_files (in DeliveryOpenxBuilder.__init__)", *args, **kwargs)
+                    return None  # Return None to indicate no files
+                gcs_utils.gcs_dataset_info_files = logged_gcs_dataset_info_files
+            if hasattr(gcs_utils, "gcs_dataset_info_path"):
+                original_gcs_dataset_info_path = gcs_utils.gcs_dataset_info_path
+                def logged_gcs_dataset_info_path(*args, **kwargs):
+                    _log_gcs_access("gcs_utils.gcs_dataset_info_path (in DeliveryOpenxBuilder.__init__)", *args, **kwargs)
+                    return None  # Return None to indicate no path
+                gcs_utils.gcs_dataset_info_path = logged_gcs_dataset_info_path
+            # Disable exists() check for GCS paths
+            if hasattr(gcs_utils, "exists"):
+                original_exists = gcs_utils.exists
+                def logged_exists(path):
+                    # If path is a GCS path (starts with gs://), log and return False immediately
+                    path_str = str(path) if hasattr(path, '__str__') else path
+                    if isinstance(path_str, str) and path_str.startswith('gs://'):
+                        _log_gcs_access("gcs_utils.exists (in DeliveryOpenxBuilder.__init__)", path=path_str)
+                        return False
+                    # For non-GCS paths, use original behavior (but still safe)
+                    try:
+                        return original_exists(path)
+                    except Exception as e:
+                        _log_gcs_access("gcs_utils.exists (exception in DeliveryOpenxBuilder.__init__)", path=path_str, error=str(e))
+                        return False
+                gcs_utils.exists = logged_exists
+            print("✅ DeliveryOpenxBuilder: TFDS GCS access monitoring enabled", file=sys.stderr)
+        except Exception as e:
+            print(f"⚠️  DeliveryOpenxBuilder: Failed to setup TFDS GCS monitoring: {e}", file=sys.stderr)
         
         # CRITICAL: Store source_dir BEFORE super().__init__() because TFDS may modify it
         # source_dir is where the actual TFRecord files and rlds_metadata.json are located
@@ -416,6 +504,10 @@ class DeliveryOpenxBuilder(tfds.core.GeneratorBasedBuilder):
         return primary, aux
 
     def _info(self) -> tfds.core.DatasetInfo:
+        # Note: GCS monitoring is already set up in __init__() before super().__init__()
+        # This method is called AFTER DatasetInfo is created, so we just ensure monitoring is still active
+        # (The patch in __init__() should have already prevented GCS access during DatasetInfo creation)
+        
         # Get joint names from metadata to generate dynamic doc strings
         joint_names = self._meta.get("joint_names", [])
         # Use actual tensor shape (28) instead of joint_names length
