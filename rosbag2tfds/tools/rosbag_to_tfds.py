@@ -479,7 +479,10 @@ def _episode_from_bag(
     main_spec: CameraStreamSpec,
     aux_specs: List[CameraStreamSpec],
 ) -> Tuple[List[Dict], Dict, Dict]:
-    bag_path = next(bag_dir.glob("*.bag"))
+    bag_files = list(bag_dir.glob("*.bag"))
+    if not bag_files:
+        raise ValueError(f"No .bag file found in directory: {bag_dir}")
+    bag_path = bag_files[0]
     sidecars = list(bag_dir.glob("*.json"))
     sidecar_path = sidecars[0] if sidecars else None
     sidecar = load_sidecar(sidecar_path) if sidecar_path else {}
@@ -913,7 +916,8 @@ def process_all(args):
     output_root = Path(args.output_dir)
     split = args.split
 
-    bag_dirs = [p for p in sorted(input_root.iterdir()) if p.is_dir()]
+    # 排除隐藏目录（如 .cos）
+    bag_dirs = [p for p in sorted(input_root.iterdir()) if p.is_dir() and not p.name.startswith('.')]
     if not bag_dirs:
         raise FileNotFoundError(f"No bag subdirectories found in {input_root}")
 

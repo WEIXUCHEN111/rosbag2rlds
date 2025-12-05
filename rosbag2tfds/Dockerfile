@@ -29,9 +29,14 @@ COPY tools/*.py /app/tools/
 # 确保 __init__.py 存在（如果不存在则创建）
 RUN touch /app/tools/__init__.py 2>/dev/null || true
 
-# 复制 run.sh 到 /app/run.sh
-COPY tools/run.sh /app/run.sh
-RUN chmod +x /app/run.sh
+# 复制脚本到 /app/tools/
+COPY tools/run.sh /app/tools/run.sh
+COPY tools/fetch_metadata.sh /app/tools/fetch_metadata.sh
+COPY tools/convert_tfds.sh /app/tools/convert_tfds.sh
+RUN chmod +x /app/tools/*.sh
+
+# 保留旧的 /app/run.sh 入口（兼容）
+RUN ln -sf /app/tools/run.sh /app/run.sh
 
 # 设置 PYTHONPATH，确保可以导入 tools 模块
 ENV PYTHONPATH=/app${PYTHONPATH:+:$PYTHONPATH}
