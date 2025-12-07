@@ -607,10 +607,6 @@ def _episode_from_bag(
     use_tf = (len(tf_timestamps) > 0 and has_left and has_right)
 
     steps: List[Dict] = []
-    prev_tcp_pos_left = None
-    prev_tcp_pos_right = None
-    prev_tcp_quat_left = None
-    prev_tcp_quat_right = None
     prev_frames: Dict[str, Tuple[bytes, str]] = {spec.topic: None for spec in [main_spec] + aux_specs}
     # Track final camera extrinsics (from TF or URDF) for metadata
     final_camera_extrinsics = camera_extrinsics
@@ -687,18 +683,26 @@ def _episode_from_bag(
 
         tcp_pos_left, tcp_quat_left, tcp_pos_right, tcp_quat_right = _tcp_from_tf(ts_ns, joint_position)
 
-        if prev_tcp_pos_left is not None:
-            world_vector_left = (tcp_pos_left - prev_tcp_pos_left).astype(np.float32)
-            rotation_delta_left = compute_rotation_delta(tcp_quat_left, prev_tcp_quat_left)
+        # Calculate world_vector as next_tcp - current_tcp (customer requirement)
+        # Check if there's a next step
+        is_last = new_idx == len(valid_indices) - 1
+        if not is_last:
+            # Get next step's TCP position
+            next_step_idx = valid_indices[new_idx + 1]
+            next_ts_ns = int(ts_main[next_step_idx])
+            next_joint_position = _row(sdr["q"], idx_joint_state, next_step_idx, 28)
+            next_tcp_pos_left, next_tcp_quat_left, next_tcp_pos_right, next_tcp_quat_right = _tcp_from_tf(next_ts_ns, next_joint_position)
+            
+            # world_vector = next_tcp - current_tcp
+            world_vector_left = (next_tcp_pos_left - tcp_pos_left).astype(np.float32)
+            world_vector_right = (next_tcp_pos_right - tcp_pos_right).astype(np.float32)
+            rotation_delta_left = compute_rotation_delta(next_tcp_quat_left, tcp_quat_left)
+            rotation_delta_right = compute_rotation_delta(next_tcp_quat_right, tcp_quat_right)
         else:
+            # Last step: no next step, use zero vector
             world_vector_left = np.zeros(3, dtype=np.float32)
-            rotation_delta_left = np.zeros(3, dtype=np.float32)
-
-        if prev_tcp_pos_right is not None:
-            world_vector_right = (tcp_pos_right - prev_tcp_pos_right).astype(np.float32)
-            rotation_delta_right = compute_rotation_delta(tcp_quat_right, prev_tcp_quat_right)
-        else:
             world_vector_right = np.zeros(3, dtype=np.float32)
+            rotation_delta_left = np.zeros(3, dtype=np.float32)
             rotation_delta_right = np.zeros(3, dtype=np.float32)
 
         world_vector = world_vector_left
@@ -722,8 +726,6 @@ def _episode_from_bag(
             action_eef_velocity = np.zeros(12, dtype=np.float32)
             obs_eef_vel = _row(ds_vel, idx_ds, step_idx, 12)
             obs_eef_eff = _row(ds_eff, idx_ds, step_idx, 12)
-
-        is_last = new_idx == len(valid_indices) - 1
         
         # Get camera extrinsics dynamically from TF if available (each step)
         # Priority: 1) TF (dynamic), 2) URDF (static fallback)
@@ -813,11 +815,6 @@ def _episode_from_bag(
                 "is_terminal": bool(is_last),
             }
         )
-
-        prev_tcp_pos_left = tcp_pos_left.copy()
-        prev_tcp_pos_right = tcp_pos_right.copy()
-        prev_tcp_quat_left = tcp_quat_left.copy()
-        prev_tcp_quat_right = tcp_quat_right.copy()
 
     episode_metadata = {
         "episode_id": bag_path.stem,
