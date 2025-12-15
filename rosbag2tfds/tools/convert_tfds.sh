@@ -107,6 +107,21 @@ ARGS+=("--depth_topics" "$DEPTH_TOPICS")
 CAMERA_INFO_TOPICS="${camera_info_topics:-/cam_h/color/camera_info,/cam_l/color/camera_info,/cam_r/color/camera_info}"
 ARGS+=("--camera_info_topics" "$CAMERA_INFO_TOPICS")
 
+# camera_link_hints
+CAMERA_LINK_HINTS="${camera_link_hints:-head:camera_head_optical_link,left:camera_left_optical_link,right:camera_right_optical_link}"
+ARGS+=("--camera_link_hints" "$CAMERA_LINK_HINTS")
+
+# TCP frame 参数（如果环境变量存在则传递）
+if [[ -n "${TCP_FRAME_LEFT:-}" ]]; then
+  ARGS+=("--tcp_frame_left" "$TCP_FRAME_LEFT")
+  echo "✅ 设置 --tcp_frame_left $TCP_FRAME_LEFT"
+fi
+
+if [[ -n "${TCP_FRAME_RIGHT:-}" ]]; then
+  ARGS+=("--tcp_frame_right" "$TCP_FRAME_RIGHT")
+  echo "✅ 设置 --tcp_frame_right $TCP_FRAME_RIGHT"
+fi
+
 # 启用 clip_to_marks（如果有 json 文件）
 ARGS+=("--clip_to_marks")
 
