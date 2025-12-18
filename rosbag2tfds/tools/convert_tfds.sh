@@ -107,9 +107,16 @@ ARGS+=("--depth_topics" "$DEPTH_TOPICS")
 CAMERA_INFO_TOPICS="${camera_info_topics:-/cam_h/color/camera_info,/cam_l/color/camera_info,/cam_r/color/camera_info}"
 ARGS+=("--camera_info_topics" "$CAMERA_INFO_TOPICS")
 
-# camera_link_hints
-CAMERA_LINK_HINTS="${camera_link_hints:-head:camera_head_optical_link,left:camera_left_optical_link,right:camera_right_optical_link}"
+# camera_link_hints (支持 JSON 或逗号分隔格式)
+CAMERA_LINK_HINTS="${camera_link_hints:-head:camera,left:l_hand_camera,right:r_hand_camera}"
 ARGS+=("--camera_link_hints" "$CAMERA_LINK_HINTS")
+
+# TF topics (支持动态 /tf 和静态 /tf_static)
+TF_TOPIC="${tf_topic:-/tf}"
+ARGS+=("--tf_topic" "$TF_TOPIC")
+
+TF_STATIC_TOPIC="${tf_static_topic:-/tf_static}"
+ARGS+=("--tf_static_topic" "$TF_STATIC_TOPIC")
 
 # TCP frame 参数（如果环境变量存在则传递）
 if [[ -n "${TCP_FRAME_LEFT:-}" ]]; then

@@ -417,11 +417,15 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
         )
         
         # Read TF transforms (if available)
-        tf_buffer, tf_timestamps = read_tf_from_bag(bag, tf_topic=args.tf_topic)
-        
+        tf_buffer, tf_timestamps = read_tf_from_bag(
+            bag,
+            tf_topic=args.tf_topic,
+            tf_static_topic=getattr(args, "tf_static_topic", "/tf_static"),
+        )
+
         # Debug: Print available frames in TF buffer
         if len(tf_timestamps) > 0:
-            available_frames = list(tf_buffer.transforms.keys())
+            available_frames = tf_buffer.all_frames()
             print(f"Debug: TF buffer contains {len(available_frames)} unique frames")
             print(f"Debug: Looking for TCP frames: left='{args.tcp_frame_left}', right='{args.tcp_frame_right}'")
             print(f"Debug: Has left TCP frame: {tf_buffer.has_frame(args.tcp_frame_left)}")
@@ -1071,6 +1075,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--clip_to_marks", action="store_true", help="Clip episode range based on sidecar marks.")
     # TF-related arguments (can be set via environment variables)
     ap.add_argument("--tf_topic", default=os.getenv("TF_TOPIC", "/tf"), help="TF topic name (default: /tf, or TF_TOPIC env var)")
+    ap.add_argument("--tf_static_topic", default=os.getenv("TF_STATIC_TOPIC", "/tf_static"), help="TF static topic name (default: /tf_static, or TF_STATIC_TOPIC env var)")
     ap.add_argument("--base_frame", default=os.getenv("BASE_FRAME", "base_link"), help="Base frame name (default: base_link, or BASE_FRAME env var)")
     ap.add_argument("--tcp_frame_left", default=os.getenv("TCP_FRAME_LEFT", "zarm_l7_end_effector"), 
                     help="Left arm TCP frame name (default: zarm_l7_end_effector, or TCP_FRAME_LEFT env var)")

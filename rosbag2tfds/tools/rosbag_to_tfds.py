@@ -422,7 +422,7 @@ def _auto_detect_tcp_frames(tf_buffer) -> Tuple[str, str]:
     """Heuristically pick TCP frame names from TF buffer (best-effort)."""
     if tf_buffer is None:
         return "", ""
-    frames = list(tf_buffer.transforms.keys())
+    frames = tf_buffer.all_frames()
     left = next((f for f in frames if "zarm_l7" in f and "end_effector" in f), "")
     if not left:
         left = next((f for f in frames if "zarm_l7" in f and "link" in f), "")
@@ -488,7 +488,11 @@ def _episode_from_bag(
     sidecar = load_sidecar(sidecar_path) if sidecar_path else {}
 
     bag = rosbag.Bag(str(bag_path), "r")
-    tf_buffer, tf_timestamps = read_tf_from_bag(bag, getattr(args, "tf_topic", "/tf"))
+    tf_buffer, tf_timestamps = read_tf_from_bag(
+        bag,
+        getattr(args, "tf_topic", "/tf"),
+        getattr(args, "tf_static_topic", "/tf_static"),
+    )
     all_data = read_all_topics(
         bag,
         camera_topics=[main_spec.topic] + [s.topic for s in aux_specs],
@@ -556,12 +560,21 @@ def _episode_from_bag(
     camera_extrinsics = {}
     joint_names: List[str] = []
     # Parse camera_link_hints once (used for both URDF and TF)
+    # Supports both JSON format: {"head":"camera","left":"l_hand_camera"}
+    # and comma-separated format: head:camera,left:l_hand_camera
     camera_link_hints = args.camera_link_hints
     if isinstance(camera_link_hints, str):
+        # Try JSON first
         try:
             camera_link_hints = json.loads(camera_link_hints)
         except Exception:
-            camera_link_hints = {}
+            # Fallback to comma-separated format
+            hints = {}
+            for item in camera_link_hints.split(","):
+                if ":" in item:
+                    camera, link = item.split(":", 1)
+                    hints[camera.strip()] = link.strip()
+            camera_link_hints = hints
     if not isinstance(camera_link_hints, dict):
         camera_link_hints = {}
     
@@ -1012,6 +1025,7 @@ def build_arg_parser():
     ap.add_argument("--tcp_frame_left", default="zarm_l7_end_effector")
     ap.add_argument("--tcp_frame_right", default="zarm_r7_end_effector")
     ap.add_argument("--tf_topic", default="/tf")
+    ap.add_argument("--tf_static_topic", default="/tf_static")
     ap.add_argument("--camera_link_hints", default=None, help="JSON dict mapping camera name to link for URDF extrinsics")
     return ap
 
