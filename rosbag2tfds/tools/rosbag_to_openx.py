@@ -55,39 +55,50 @@ CameraInfo = Tuple[List[bytes], np.ndarray, List[str]]
 def compute_rotation_delta(quat_current: np.ndarray, quat_previous: np.ndarray) -> np.ndarray:
     """
     Compute rotation delta from two quaternions using optimized NumPy operations.
-    
+
     This is faster than using scipy.spatial.transform.Rotation because it avoids
     object creation overhead and uses direct quaternion math.
-    
+
     Args:
         quat_current: Current quaternion [x, y, z, w]
         quat_previous: Previous quaternion [x, y, z, w]
-    
+
     Returns:
         Rotation delta as euler angles [roll, pitch, yaw] in radians
     """
     if quat_previous is None:
         return np.zeros(3, dtype=np.float32)
-    
+
     try:
         # Normalize quaternions
         q_curr = quat_current / np.linalg.norm(quat_current)
         q_prev = quat_previous / np.linalg.norm(quat_previous)
-        
+
+        # Ensure quaternions are in the same hemisphere to avoid wrap-around discontinuities
+        # q and -q represent the same rotation, but can cause jumps in euler angles
+        if np.dot(q_curr, q_prev) < 0:
+            q_curr = -q_curr
+
         # Compute relative quaternion: q_delta = q_current * q_previous.inverse()
         # q_prev.inverse = [-x, -y, -z, w] (for unit quaternion)
         q_prev_inv = np.array([-q_prev[0], -q_prev[1], -q_prev[2], q_prev[3]], dtype=np.float32)
         
-        # Quaternion multiplication: q1 * q2
-        # [w1*w2 - x1*x2 - y1*y2 - z1*z2,
-        #  w1*x2 + x1*w2 + y1*z2 - z1*y2,
-        #  w1*y2 - x1*z2 + y1*w2 + z1*x2,
-        #  w1*z2 + x1*y2 - y1*x2 + z1*w2]
+        # Quaternion multiplication: q_curr * q_prev_inv
+        # Input quaternions are [x, y, z, w] format
+        # Standard quaternion multiplication formula:
+        #   w = w1*w2 - x1*x2 - y1*y2 - z1*z2
+        #   x = w1*x2 + x1*w2 + y1*z2 - z1*y2
+        #   y = w1*y2 - x1*z2 + y1*w2 + z1*x2
+        #   z = w1*z2 + x1*y2 - y1*x2 + z1*w2
+        # Output: [x, y, z, w] to match input format
+        x1, y1, z1, w1 = q_curr[0], q_curr[1], q_curr[2], q_curr[3]
+        x2, y2, z2, w2 = q_prev_inv[0], q_prev_inv[1], q_prev_inv[2], q_prev_inv[3]
+
         q_delta = np.array([
-            q_curr[3] * q_prev_inv[3] - q_curr[0] * q_prev_inv[0] - q_curr[1] * q_prev_inv[1] - q_curr[2] * q_prev_inv[2],
-            q_curr[3] * q_prev_inv[0] + q_curr[0] * q_prev_inv[3] + q_curr[1] * q_prev_inv[2] - q_curr[2] * q_prev_inv[1],
-            q_curr[3] * q_prev_inv[1] - q_curr[0] * q_prev_inv[2] + q_curr[1] * q_prev_inv[3] + q_curr[2] * q_prev_inv[0],
-            q_curr[3] * q_prev_inv[2] + q_curr[0] * q_prev_inv[1] - q_curr[1] * q_prev_inv[0] + q_curr[2] * q_prev_inv[3],
+            w1*x2 + x1*w2 + y1*z2 - z1*y2,  # x
+            w1*y2 - x1*z2 + y1*w2 + z1*x2,  # y
+            w1*z2 + x1*y2 - y1*x2 + z1*w2,  # z
+            w1*w2 - x1*x2 - y1*y2 - z1*z2,  # w
         ], dtype=np.float32)
         
         # Normalize
@@ -311,7 +322,22 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
     sidecar_path = Path(args.sidecar) if args.sidecar else _default_sidecar_path(bag_path)
     sidecar = load_sidecar(sidecar_path if sidecar_path.exists() else None)
 
-    urdf_meta: Dict = {}
+    # Default joint names for 28-dim joint array (used when URDF is not available)
+    # This matches the hardcoded structure in the robot's data format
+    DEFAULT_JOINT_NAMES = [
+        # Left leg joints (indices 0-5)
+        "l_leg_roll", "l_leg_yaw", "l_leg_pitch", "l_knee", "l_foot_pitch", "l_foot_roll",
+        # Right leg joints (indices 6-11)
+        "r_leg_roll", "r_leg_yaw", "r_leg_pitch", "r_knee", "r_foot_pitch", "r_foot_roll",
+        # Left arm joints (indices 12-18)
+        "l_arm_pitch", "l_arm_roll", "l_arm_yaw", "l_forearm_pitch", "l_hand_yaw", "l_hand_pitch", "l_hand_roll",
+        # Right arm joints (indices 19-25)
+        "r_arm_pitch", "r_arm_roll", "r_arm_yaw", "r_forearm_pitch", "r_hand_yaw", "r_hand_pitch", "r_hand_roll",
+        # Head joints (indices 26-27)
+        "head_yaw", "head_pitch",
+    ]
+
+    urdf_meta: Dict = {"joint_names": DEFAULT_JOINT_NAMES.copy()}
     camera_extrinsics: Dict[str, Dict] = {}
     # Only load URDF if explicitly specified via --urdf argument
     # Debug: Print URDF argument value to help diagnose unexpected URDF loading
@@ -319,7 +345,7 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
         print(f"Debug: --urdf argument provided: '{args.urdf}'")
     else:
         print(f"Debug: --urdf argument not provided (value: {args.urdf})")
-    
+
     if args.urdf:
         urdf_path = Path(args.urdf)
         # Priority: 1) Use specified path if exists, 2) Search in /cos/files if not found
@@ -331,12 +357,17 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
                 print(f"Info: URDF not found at specified path, using from mount path: {urdf_path}")
             else:
                 print(f"Warning: URDF file not found at specified path '{args.urdf}' and not found in /cos/files")
-        
+
         if urdf_path.exists():
             try:
                 print(f"✓ Loading URDF from: {urdf_path}")
                 urdf_tree = load_urdf(urdf_path)
-                urdf_meta["joint_names"] = extract_joint_order(urdf_tree)
+                urdf_joint_names = extract_joint_order(urdf_tree)
+                # Only use URDF joint names if they match expected count (28)
+                if len(urdf_joint_names) == 28:
+                    urdf_meta["joint_names"] = urdf_joint_names
+                elif urdf_joint_names:
+                    print(f"⚠️  URDF has {len(urdf_joint_names)} joints, expected 28. Using default joint names.")
                 camera_extrinsics = extract_camera_extrinsics(
                     urdf_tree, camera_link_hints=_parse_camera_link_hints(args.camera_link_hints)
                 )

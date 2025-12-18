@@ -281,16 +281,128 @@ def _align_streams(
     camera_streams: Dict[str, Tuple[CameraStreamSpec, Tuple[List[bytes], np.ndarray, List[str]]]],
     main_topic: str,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
+    """Align all camera streams to main topic timeline using nearest-neighbor matching."""
+    from tools.synchronization import nearest_indices
+
     _, (_, ts_main, _) = camera_streams[main_topic]
     ts_maps = {}
     for topic, (_, (_, ts, _)) in camera_streams.items():
         if len(ts) == 0:
-            ts_maps[topic] = np.full_like(ts_main, -1)
+            ts_maps[topic] = np.full(len(ts_main), -1, dtype=np.int32)
             continue
-        idx = np.searchsorted(ts, ts_main, side="left")
-        idx = np.clip(idx, 0, len(ts) - 1)
+        # Use nearest_indices for proper nearest-neighbor alignment
+        idx = nearest_indices(ts, ts_main)
         ts_maps[topic] = idx
     return ts_main, ts_maps
+
+
+def _report_camera_alignment(
+    camera_streams: Dict[str, Tuple[CameraStreamSpec, Tuple[List[bytes], np.ndarray, List[str]]]],
+    idx_maps: Dict[str, np.ndarray],
+    ts_main: np.ndarray,
+):
+    """Report alignment statistics: RGB↔Depth, RGB↔RGB, Depth↔Depth misalignment."""
+
+    # Separate RGB and Depth streams
+    rgb_streams: Dict[str, Tuple[CameraStreamSpec, np.ndarray]] = {}
+    depth_streams: Dict[str, Tuple[CameraStreamSpec, np.ndarray]] = {}
+
+    for topic, (spec, (_, ts, _)) in camera_streams.items():
+        if spec.stream_kind == "rgb":
+            rgb_streams[topic] = (spec, ts)
+        elif spec.stream_kind == "depth":
+            depth_streams[topic] = (spec, ts)
+
+    def _compute_offsets_ms(ts1: np.ndarray, ts2: np.ndarray, idx1: np.ndarray, idx2: np.ndarray, ts_main: np.ndarray) -> Tuple[float, float, float]:
+        """Compute alignment offsets between two streams (in ms)."""
+        if len(ts1) == 0 or len(ts2) == 0 or len(ts_main) == 0:
+            return 0.0, 0.0, 0.0
+
+        # Get aligned timestamps for each stream
+        aligned_ts1 = ts1[np.clip(idx1, 0, len(ts1) - 1)]
+        aligned_ts2 = ts2[np.clip(idx2, 0, len(ts2) - 1)]
+
+        # Compute offset between the two streams (in ns)
+        offsets_ns = aligned_ts1.astype(np.float64) - aligned_ts2.astype(np.float64)
+
+        median_ms = float(np.median(offsets_ns)) / 1e6
+        max_ms = float(np.max(np.abs(offsets_ns))) / 1e6
+        mean_ms = float(np.mean(np.abs(offsets_ns))) / 1e6
+
+        return median_ms, max_ms, mean_ms
+
+    print("\n" + "=" * 70)
+    print("📊 Camera Stream Alignment Report")
+    print("=" * 70)
+
+    # 1. RGB ↔ Depth misalignment (same camera)
+    print("\n🔵 RGB ↔ Depth Misalignment (same camera):")
+    rgb_depth_pairs = []
+    for rgb_topic, (rgb_spec, rgb_ts) in rgb_streams.items():
+        for depth_topic, (depth_spec, depth_ts) in depth_streams.items():
+            if rgb_spec.camera == depth_spec.camera:
+                rgb_depth_pairs.append((rgb_topic, depth_topic, rgb_spec.camera, rgb_ts, depth_ts))
+
+    if rgb_depth_pairs:
+        for rgb_topic, depth_topic, camera, rgb_ts, depth_ts in rgb_depth_pairs:
+            rgb_idx = idx_maps.get(rgb_topic, np.array([]))
+            depth_idx = idx_maps.get(depth_topic, np.array([]))
+            if len(rgb_idx) > 0 and len(depth_idx) > 0:
+                median_ms, max_ms, mean_ms = _compute_offsets_ms(rgb_ts, depth_ts, rgb_idx, depth_idx, ts_main)
+                status = "✅" if max_ms < 50 else ("⚠️" if max_ms < 100 else "❌")
+                print(f"   {status} [{camera}] median={median_ms:+.2f}ms, max={max_ms:.2f}ms, mean={mean_ms:.2f}ms")
+                print(f"      RGB:   {rgb_topic} ({len(rgb_ts)} frames)")
+                print(f"      Depth: {depth_topic} ({len(depth_ts)} frames)")
+    else:
+        print("   (no RGB-Depth pairs found for same camera)")
+
+    # 2. RGB ↔ RGB misalignment (cross-camera)
+    print("\n🟢 RGB ↔ RGB Misalignment (cross-camera):")
+    rgb_topics = list(rgb_streams.keys())
+    if len(rgb_topics) >= 2:
+        for i, topic1 in enumerate(rgb_topics):
+            for topic2 in rgb_topics[i+1:]:
+                spec1, ts1 = rgb_streams[topic1]
+                spec2, ts2 = rgb_streams[topic2]
+                idx1 = idx_maps.get(topic1, np.array([]))
+                idx2 = idx_maps.get(topic2, np.array([]))
+                if len(idx1) > 0 and len(idx2) > 0:
+                    median_ms, max_ms, mean_ms = _compute_offsets_ms(ts1, ts2, idx1, idx2, ts_main)
+                    status = "✅" if max_ms < 50 else ("⚠️" if max_ms < 100 else "❌")
+                    print(f"   {status} [{spec1.camera}] ↔ [{spec2.camera}]: median={median_ms:+.2f}ms, max={max_ms:.2f}ms, mean={mean_ms:.2f}ms")
+    else:
+        print("   (only one RGB stream, no cross-camera comparison)")
+
+    # 3. Depth ↔ Depth misalignment (cross-camera)
+    print("\n🟠 Depth ↔ Depth Misalignment (cross-camera):")
+    depth_topics = list(depth_streams.keys())
+    if len(depth_topics) >= 2:
+        for i, topic1 in enumerate(depth_topics):
+            for topic2 in depth_topics[i+1:]:
+                spec1, ts1 = depth_streams[topic1]
+                spec2, ts2 = depth_streams[topic2]
+                idx1 = idx_maps.get(topic1, np.array([]))
+                idx2 = idx_maps.get(topic2, np.array([]))
+                if len(idx1) > 0 and len(idx2) > 0:
+                    median_ms, max_ms, mean_ms = _compute_offsets_ms(ts1, ts2, idx1, idx2, ts_main)
+                    status = "✅" if max_ms < 50 else ("⚠️" if max_ms < 100 else "❌")
+                    print(f"   {status} [{spec1.camera}] ↔ [{spec2.camera}]: median={median_ms:+.2f}ms, max={max_ms:.2f}ms, mean={mean_ms:.2f}ms")
+    else:
+        print("   (fewer than 2 depth streams, no cross-camera comparison)")
+
+    # 4. Summary: alignment to main timeline
+    print("\n📐 Alignment to Main Timeline:")
+    for topic, (spec, ts) in list(rgb_streams.items()) + list(depth_streams.items()):
+        idx = idx_maps.get(topic, np.array([]))
+        if len(ts) > 0 and len(idx) > 0 and len(ts_main) > 0:
+            aligned_ts = ts[np.clip(idx, 0, len(ts) - 1)]
+            offsets_ns = aligned_ts.astype(np.float64) - ts_main.astype(np.float64)
+            median_ms = float(np.median(offsets_ns)) / 1e6
+            max_ms = float(np.max(np.abs(offsets_ns))) / 1e6
+            status = "✅" if max_ms < 50 else ("⚠️" if max_ms < 100 else "❌")
+            print(f"   {status} [{spec.camera}/{spec.stream_kind}] → main: median={median_ms:+.2f}ms, max={max_ms:.2f}ms ({len(ts)} frames)")
+
+    print("=" * 70 + "\n")
 
 
 def _build_camera_specs(args) -> Tuple[CameraStreamSpec, List[CameraStreamSpec]]:
@@ -508,6 +620,9 @@ def _episode_from_bag(
     if n_steps == 0:
         raise ValueError(f"No frames found for {bag_path}")
 
+    # Report camera alignment statistics
+    _report_camera_alignment(camera_streams, idx_maps, ts_main)
+
     jc = all_data["joint_cmd"]
     sdr = all_data["sensors_data_raw"]
     lc_pos, lc_vel, lc_ts = all_data["leju_claw_cmd"]
@@ -558,7 +673,22 @@ def _episode_from_bag(
     eef_dim = 2 if eef_type == "leju_claw" else 12
 
     camera_extrinsics = {}
-    joint_names: List[str] = []
+    # Default joint names for 28-dim joint array (used when URDF is not available)
+    # This matches the hardcoded structure in the robot's data format
+    DEFAULT_JOINT_NAMES = [
+        # Left leg joints (indices 0-5)
+        "l_leg_roll", "l_leg_yaw", "l_leg_pitch", "l_knee", "l_foot_pitch", "l_foot_roll",
+        # Right leg joints (indices 6-11)
+        "r_leg_roll", "r_leg_yaw", "r_leg_pitch", "r_knee", "r_foot_pitch", "r_foot_roll",
+        # Left arm joints (indices 12-18)
+        "l_arm_pitch", "l_arm_roll", "l_arm_yaw", "l_forearm_pitch", "l_hand_yaw", "l_hand_pitch", "l_hand_roll",
+        # Right arm joints (indices 19-25)
+        "r_arm_pitch", "r_arm_roll", "r_arm_yaw", "r_forearm_pitch", "r_hand_yaw", "r_hand_pitch", "r_hand_roll",
+        # Head joints (indices 26-27)
+        "head_yaw", "head_pitch",
+    ]
+    joint_names: List[str] = DEFAULT_JOINT_NAMES.copy()
+
     # Parse camera_link_hints once (used for both URDF and TF)
     # Supports both JSON format: {"head":"camera","left":"l_hand_camera"}
     # and comma-separated format: head:camera,left:l_hand_camera
@@ -577,7 +707,7 @@ def _episode_from_bag(
             camera_link_hints = hints
     if not isinstance(camera_link_hints, dict):
         camera_link_hints = {}
-    
+
     if args.urdf:
         urdf_path = Path(args.urdf)
         if not urdf_path.exists():
@@ -586,7 +716,12 @@ def _episode_from_bag(
                 urdf_path = Path(mount_urdf)
         if urdf_path.exists():
             urdf_tree = load_urdf(urdf_path)
-            joint_names = extract_joint_order(urdf_tree)
+            urdf_joint_names = extract_joint_order(urdf_tree)
+            # Only use URDF joint names if they match expected count (28)
+            if len(urdf_joint_names) == 28:
+                joint_names = urdf_joint_names
+            elif urdf_joint_names:
+                print(f"⚠️  URDF has {len(urdf_joint_names)} joints, expected 28. Using default joint names.")
             camera_extrinsics = extract_camera_extrinsics(
                 urdf_tree,
                 camera_link_hints=camera_link_hints or {},
