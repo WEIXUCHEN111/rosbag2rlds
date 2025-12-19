@@ -11,16 +11,16 @@ This script checks:
 3. Plots curves for visual inspection
 """
 
+import glob
 import json
 import sys
 from pathlib import Path
 import numpy as np
 
 try:
-    import tensorflow_datasets as tfds
     import tensorflow as tf
 except ImportError:
-    print("Please install tensorflow-datasets: pip install tensorflow-datasets")
+    print("Please install tensorflow: pip install tensorflow")
     sys.exit(1)
 
 try:
@@ -31,36 +31,108 @@ except ImportError:
     print("Warning: matplotlib not installed, skipping plots")
 
 
-def load_episode(dataset_path: str, episode_idx: int = 0):
-    """Load a single episode from the dataset."""
-    # Add dataset path to TFDS data dir
-    data_dir = str(Path(dataset_path).parent.parent)
-    ds = tfds.load('delivery_openx', split='train', data_dir=data_dir)
-    
-    for i, episode in enumerate(ds):
-        if i == episode_idx:
-            return episode
-    raise ValueError(f"Episode {episode_idx} not found")
+def load_episode_from_tfrecord(dataset_path: str, episode_idx: int = 0):
+    """Load a single episode from TFRecord files directly.
+
+    In RLDS format, each TFRecord contains one episode with all steps flattened.
+    """
+    # Find train directory
+    train_dir = Path(dataset_path) / "train"
+    if not train_dir.exists():
+        raise ValueError(f"Train directory not found: {train_dir}")
+
+    # Find all TFRecord files
+    tfrecord_files = sorted(glob.glob(str(train_dir / "*.tfrecord*")))
+    if not tfrecord_files:
+        raise ValueError(f"No TFRecord files found in {train_dir}")
+
+    print(f"📁 Found {len(tfrecord_files)} TFRecord files")
+
+    # Read all records (each record = one episode in RLDS format)
+    all_episodes = []
+    for tfrecord_file in tfrecord_files:
+        dataset = tf.data.TFRecordDataset(tfrecord_file)
+        for record in dataset:
+            example = tf.train.Example()
+            example.ParseFromString(record.numpy())
+            features = example.features.feature
+
+            # Get episode_id and num_steps
+            if 'episode_metadata/episode_id' in features:
+                ep_id = features['episode_metadata/episode_id'].bytes_list.value[0].decode('utf-8')
+            else:
+                ep_id = f"episode_{len(all_episodes)}"
+
+            if 'episode_metadata/num_steps' in features:
+                num_steps = features['episode_metadata/num_steps'].int64_list.value[0]
+            else:
+                # Infer from data length
+                if 'steps/action/world_vector_left' in features:
+                    num_steps = len(features['steps/action/world_vector_left'].float_list.value) // 3
+                else:
+                    num_steps = 0
+
+            all_episodes.append({
+                'id': ep_id,
+                'num_steps': num_steps,
+                'features': features
+            })
+
+    print(f"� Total episodes: {len(all_episodes)}")
+
+    # Get the requested episode
+    if episode_idx >= len(all_episodes):
+        raise ValueError(f"Episode {episode_idx} not found, only {len(all_episodes)} episodes available")
+
+    episode = all_episodes[episode_idx]
+    print(f"📋 Loading episode: {episode['id']} ({episode['num_steps']} steps)")
+
+    return [episode['features']], episode['num_steps']
 
 
-def extract_arrays(episode):
-    """Extract relevant arrays from episode."""
-    tcp_pos_left = []
-    tcp_quat_left = []
-    world_vector = []
-    rotation_delta = []
-    
-    for step in episode['steps']:
-        tcp_pos_left.append(step['observation']['state']['tcp_pose_left'][:3].numpy())
-        tcp_quat_left.append(step['observation']['state']['tcp_pose_left'][3:].numpy())
-        world_vector.append(step['action']['world_vector'].numpy())
-        rotation_delta.append(step['action']['rotation_delta'].numpy())
-    
+def extract_arrays_from_features(steps, num_steps: int):
+    """Extract relevant arrays from TFRecord features (RLDS format).
+
+    In RLDS format, each episode is stored as a single TFRecord with all steps flattened.
+    For example, tcp_position_left has shape [num_steps * 3] for 3D positions.
+    """
+    # Get data from the first (and only) record - it contains all steps
+    features = steps[0]
+
+    # Extract tcp_position_left: shape [num_steps * 3] -> [num_steps, 3]
+    if 'steps/observation/state/tcp_position_left' in features:
+        tcp_pos_flat = list(features['steps/observation/state/tcp_position_left'].float_list.value)
+        tcp_pos_left = np.array(tcp_pos_flat).reshape(-1, 3)
+    else:
+        tcp_pos_left = np.zeros((num_steps, 3))
+
+    # Extract tcp_orientation_left: shape [num_steps * 4] -> [num_steps, 4]
+    if 'steps/observation/state/tcp_orientation_left' in features:
+        tcp_quat_flat = list(features['steps/observation/state/tcp_orientation_left'].float_list.value)
+        tcp_quat_left = np.array(tcp_quat_flat).reshape(-1, 4)
+    else:
+        tcp_quat_left = np.zeros((num_steps, 4))
+        tcp_quat_left[:, 3] = 1  # default quaternion [0,0,0,1]
+
+    # Extract world_vector_left: shape [num_steps * 3] -> [num_steps, 3]
+    if 'steps/action/world_vector_left' in features:
+        wv_flat = list(features['steps/action/world_vector_left'].float_list.value)
+        world_vector = np.array(wv_flat).reshape(-1, 3)
+    else:
+        world_vector = np.zeros((num_steps, 3))
+
+    # Extract rotation_delta_left: shape [num_steps * 3] -> [num_steps, 3]
+    if 'steps/action/rotation_delta_left' in features:
+        rd_flat = list(features['steps/action/rotation_delta_left'].float_list.value)
+        rotation_delta = np.array(rd_flat).reshape(-1, 3)
+    else:
+        rotation_delta = np.zeros((num_steps, 3))
+
     return {
-        'tcp_pos_left': np.array(tcp_pos_left),
-        'tcp_quat_left': np.array(tcp_quat_left),
-        'world_vector': np.array(world_vector),
-        'rotation_delta': np.array(rotation_delta),
+        'tcp_pos_left': tcp_pos_left,
+        'tcp_quat_left': tcp_quat_left,
+        'world_vector': world_vector,
+        'rotation_delta': rotation_delta,
     }
 
 
@@ -103,25 +175,42 @@ def verify_world_vector(data):
 
 
 def check_rotation_discontinuities(data, threshold=0.5):
-    """Check for discontinuities in rotation_delta."""
+    """Check for discontinuities in rotation_delta (wrap-around detection)."""
     rotation_delta = data['rotation_delta']
-    
+
     print("\n" + "=" * 60)
-    print("🔄 Checking rotation_delta for discontinuities")
+    print("🔄 Checking rotation_delta for wrap-around discontinuities")
     print("=" * 60)
-    
+
+    # Check 1: Large jumps in rotation_delta values between adjacent steps
     discontinuities = []
     for t in range(1, len(rotation_delta)):
         diff = np.abs(rotation_delta[t] - rotation_delta[t - 1])
         if np.any(diff > threshold):
             discontinuities.append((t, diff))
-            print(f"  ⚠️  Step {t}: jump = {diff} rad")
-    
-    if not discontinuities:
-        print(f"  ✅ No discontinuities found (threshold: {threshold} rad)")
+
+    if discontinuities:
+        print(f"  ⚠️  Found {len(discontinuities)} jumps > {threshold} rad:")
+        for t, diff in discontinuities[:10]:  # Show first 10
+            print(f"      Step {t}: jump = [{diff[0]:.3f}, {diff[1]:.3f}, {diff[2]:.3f}] rad")
+        if len(discontinuities) > 10:
+            print(f"      ... and {len(discontinuities) - 10} more")
     else:
-        print(f"  ❌ Found {len(discontinuities)} discontinuities")
-    
+        print(f"  ✅ No large jumps found (threshold: {threshold} rad)")
+
+    # Check 2: Values near ±π (sign of wrap-around issues)
+    near_pi_count = np.sum(np.abs(rotation_delta) > 2.5)  # > ~143 degrees
+    if near_pi_count > 0:
+        print(f"  ⚠️  {near_pi_count} values near ±π (potential wrap-around)")
+    else:
+        print(f"  ✅ No values near ±π")
+
+    # Statistics
+    print(f"\n  📊 rotation_delta statistics:")
+    print(f"      min:  [{rotation_delta[:, 0].min():.4f}, {rotation_delta[:, 1].min():.4f}, {rotation_delta[:, 2].min():.4f}]")
+    print(f"      max:  [{rotation_delta[:, 0].max():.4f}, {rotation_delta[:, 1].max():.4f}, {rotation_delta[:, 2].max():.4f}]")
+    print(f"      mean: [{rotation_delta[:, 0].mean():.4f}, {rotation_delta[:, 1].mean():.4f}, {rotation_delta[:, 2].mean():.4f}]")
+
     return discontinuities
 
 
@@ -129,9 +218,9 @@ def plot_curves(data, output_path: str = None):
     """Plot world_vector and rotation_delta curves."""
     if not HAS_MATPLOTLIB:
         return
-    
-    fig, axes = plt.subplots(2, 2, figsize=(14, 10))
-    
+
+    fig, axes = plt.subplots(2, 3, figsize=(18, 10))
+
     # World vector
     ax = axes[0, 0]
     wv = data['world_vector']
@@ -143,19 +232,37 @@ def plot_curves(data, output_path: str = None):
     ax.set_ylabel('Delta position (m)')
     ax.legend()
     ax.grid(True, alpha=0.3)
-    
-    # Rotation delta
+
+    # Rotation delta with ±π reference lines
     ax = axes[0, 1]
     rd = data['rotation_delta']
     ax.plot(rd[:, 0], label='roll', alpha=0.8)
     ax.plot(rd[:, 1], label='pitch', alpha=0.8)
     ax.plot(rd[:, 2], label='yaw', alpha=0.8)
-    ax.set_title('rotation_delta (left arm)')
+    # Add ±π reference lines to show wrap-around threshold
+    ax.axhline(y=np.pi, color='r', linestyle='--', alpha=0.5, label='±π')
+    ax.axhline(y=-np.pi, color='r', linestyle='--', alpha=0.5)
+    ax.set_title('rotation_delta (left arm) - check for ±π jumps')
     ax.set_xlabel('Step')
     ax.set_ylabel('Delta rotation (rad)')
     ax.legend()
     ax.grid(True, alpha=0.3)
-    
+
+    # Rotation delta - full scale view (like customer's image)
+    ax = axes[0, 2]
+    ax.plot(rd[:, 0], label='roll', alpha=0.8)
+    ax.plot(rd[:, 1], label='pitch', alpha=0.8)
+    ax.plot(rd[:, 2], label='yaw', alpha=0.8)
+    ax.axhline(y=np.pi, color='r', linestyle='--', alpha=0.5)
+    ax.axhline(y=-np.pi, color='r', linestyle='--', alpha=0.5)
+    ax.axhline(y=0, color='g', linestyle='-', alpha=0.3)
+    ax.set_ylim(-4, 4)  # Fixed scale to match customer's image
+    ax.set_title('rotation_delta (fixed scale ±4 rad)')
+    ax.set_xlabel('Step')
+    ax.set_ylabel('Delta rotation (rad)')
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+
     # TCP position
     ax = axes[1, 0]
     tcp = data['tcp_pos_left']
@@ -167,7 +274,7 @@ def plot_curves(data, output_path: str = None):
     ax.set_ylabel('Position (m)')
     ax.legend()
     ax.grid(True, alpha=0.3)
-    
+
     # Verify: computed vs actual world_vector
     ax = axes[1, 1]
     computed_wv = np.diff(tcp, axis=0)
@@ -177,7 +284,20 @@ def plot_curves(data, output_path: str = None):
     ax.set_xlabel('Step')
     ax.set_ylabel('Error (m)')
     ax.grid(True, alpha=0.3)
-    
+
+    # Rotation delta jumps between steps
+    ax = axes[1, 2]
+    rd_diff = np.abs(np.diff(rd, axis=0))
+    ax.plot(rd_diff[:, 0], label='roll jump', alpha=0.8)
+    ax.plot(rd_diff[:, 1], label='pitch jump', alpha=0.8)
+    ax.plot(rd_diff[:, 2], label='yaw jump', alpha=0.8)
+    ax.axhline(y=0.5, color='r', linestyle='--', alpha=0.5, label='threshold')
+    ax.set_title('rotation_delta step-to-step jumps')
+    ax.set_xlabel('Step')
+    ax.set_ylabel('|delta[t] - delta[t-1]| (rad)')
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+
     plt.tight_layout()
     
     if output_path:
@@ -191,22 +311,23 @@ def main():
     if len(sys.argv) < 2:
         print("Usage: python verify_deltas.py /path/to/dataset/delivery_openx/1.0.0 [episode_idx]")
         sys.exit(1)
-    
+
     dataset_path = sys.argv[1]
     episode_idx = int(sys.argv[2]) if len(sys.argv) > 2 else 0
-    
+
     print(f"\n📂 Dataset: {dataset_path}")
     print(f"📋 Episode: {episode_idx}")
-    
-    episode = load_episode(dataset_path, episode_idx)
-    data = extract_arrays(episode)
-    
+
+    # Load episode from TFRecord files directly
+    steps, num_steps = load_episode_from_tfrecord(dataset_path, episode_idx)
+    data = extract_arrays_from_features(steps, num_steps)
+
     print(f"📊 Steps: {len(data['tcp_pos_left'])}")
-    
+
     # Verify
     verify_world_vector(data)
     check_rotation_discontinuities(data)
-    
+
     # Plot
     output_path = Path(dataset_path) / f"delta_verification_ep{episode_idx}.png"
     plot_curves(data, str(output_path))
