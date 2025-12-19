@@ -725,15 +725,7 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
                 print(f"Warning: URDF file not found: {args.urdf}. TCP pose fields will be set to zeros.")
         else:
             print("Info: No URDF path provided. TCP pose fields will be set to zeros.")
-    
-    # Track previous TCP state for computing deltas (Open-X format)
-    prev_tcp_pos_left = None
-    prev_tcp_pos_right = None
-    prev_tcp_quat_left = None
-    prev_tcp_quat_right = None
-    prev_eef_pos = None
-    prev_eef_rot = None
-    
+
     # Pre-compute common strings to avoid repeated encoding
     episode_id_str = legacy_writer._str(episode_id)
     bag_path_str = legacy_writer._str(str(bag_path))
@@ -941,57 +933,89 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
                 gripper_closedness = 0.0
         
         # Compute Open-X format actions based on TCP pose
-        # Left arm world_vector and rotation_delta
-        if prev_tcp_pos_left is not None:
-            world_vector_left = (tcp_pos_left - prev_tcp_pos_left).astype(np.float32)
+        # Customer requirement: a_t = s_(t+1) - s_t (look-ahead, not backward)
+        # For last step, use zeros since there's no next step
+
+        if not is_last_step:
+            # Get next step's TCP pose from TF
+            next_step_idx = valid_indices[new_idx + 1]
+            next_ts_ns = int(ts_main[next_step_idx])
+
+            # Initialize next TCP poses
+            next_tcp_pos_left = np.zeros(3, dtype=np.float32)
+            next_tcp_pos_right = np.zeros(3, dtype=np.float32)
+            next_tcp_quat_left = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+            next_tcp_quat_right = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+
+            if use_tf:
+                try:
+                    next_tcp_left = get_tcp_pose_from_tf(
+                        tf_buffer, args.base_frame, tcp_frame_left_actual, next_ts_ns
+                    )
+                    if next_tcp_left is not None:
+                        next_tcp_pos_left, next_tcp_quat_left = next_tcp_left
+                except Exception:
+                    pass  # Keep zeros
+
+                try:
+                    next_tcp_right = get_tcp_pose_from_tf(
+                        tf_buffer, args.base_frame, tcp_frame_right_actual, next_ts_ns
+                    )
+                    if next_tcp_right is not None:
+                        next_tcp_pos_right, next_tcp_quat_right = next_tcp_right
+                except Exception:
+                    pass  # Keep zeros
+            elif fk_calculator is not None:
+                # Use FK if TF not available
+                next_joint_position = _row(sdr["q"], idx_joint_state, next_step_idx, 28)
+                try:
+                    next_fk_left = fk_calculator.compute_tcp_pose(next_joint_position, "left")
+                    if next_fk_left is not None:
+                        next_tcp_pos_left, next_tcp_quat_left = next_fk_left
+                except Exception:
+                    pass
+                try:
+                    next_fk_right = fk_calculator.compute_tcp_pose(next_joint_position, "right")
+                    if next_fk_right is not None:
+                        next_tcp_pos_right, next_tcp_quat_right = next_fk_right
+                except Exception:
+                    pass
+
+            # world_vector = next_tcp - current_tcp
+            world_vector_left = (next_tcp_pos_left - tcp_pos_left).astype(np.float32)
+            world_vector_right = (next_tcp_pos_right - tcp_pos_right).astype(np.float32)
+
+            # rotation_delta = R_(t+1) * R_t^(-1)
+            rotation_delta_left = compute_rotation_delta(next_tcp_quat_left, tcp_quat_left)
+            rotation_delta_right = compute_rotation_delta(next_tcp_quat_right, tcp_quat_right)
         else:
+            # Last step: no next step, use zeros
             world_vector_left = np.zeros(3, dtype=np.float32)
-        
-        if prev_tcp_quat_left is not None:
-            rotation_delta_left = compute_rotation_delta(tcp_quat_left, prev_tcp_quat_left)
-        else:
-            rotation_delta_left = np.zeros(3, dtype=np.float32)
-        
-        # Right arm world_vector and rotation_delta
-        if prev_tcp_pos_right is not None:
-            world_vector_right = (tcp_pos_right - prev_tcp_pos_right).astype(np.float32)
-        else:
             world_vector_right = np.zeros(3, dtype=np.float32)
-        
-        if prev_tcp_quat_right is not None:
-            rotation_delta_right = compute_rotation_delta(tcp_quat_right, prev_tcp_quat_right)
-        else:
+            rotation_delta_left = np.zeros(3, dtype=np.float32)
             rotation_delta_right = np.zeros(3, dtype=np.float32)
-        
+
         # Main action fields (use left arm for compatibility with single-arm models)
         world_vector = world_vector_left
         rotation_delta = rotation_delta_left
-        
+
         # gripper_closedness_action: placeholder 0.0 for dexterous hands
         gripper_closedness_action = np.array([0.0], dtype=np.float32)
-        
+
         # terminate_episode: 1.0 if last step, else 0.0
         terminate_episode = np.array(1.0 if is_last_step else 0.0, dtype=np.float32)
-        
+
         # Write Open-X format actions (main fields for dataset import/training)
         feat["action/world_vector"] = legacy_writer._float_list(list(world_vector))
         feat["action/rotation_delta"] = legacy_writer._float_list(list(rotation_delta))
         feat["action/gripper_closedness_action"] = legacy_writer._float_list(list(gripper_closedness_action))
         feat["action/terminate_episode"] = legacy_writer._float_list([terminate_episode])
-        
+
         # Write optional action fields (left/right arm details for user access)
         feat["action/world_vector_left"] = legacy_writer._float_list(list(world_vector_left))
         feat["action/world_vector_right"] = legacy_writer._float_list(list(world_vector_right))
         feat["action/rotation_delta_left"] = legacy_writer._float_list(list(rotation_delta_left))
         feat["action/rotation_delta_right"] = legacy_writer._float_list(list(rotation_delta_right))
-        
-        # Update previous state for next iteration
-        prev_tcp_pos_left = tcp_pos_left.copy()
-        prev_tcp_pos_right = tcp_pos_right.copy()
-        prev_tcp_quat_left = tcp_quat_left.copy()
-        prev_tcp_quat_right = tcp_quat_right.copy()
-        prev_eef_pos = eef_pos_current.copy()
-        prev_eef_rot = np.zeros(3, dtype=np.float32)  # Keep for backward compatibility
 
         example = tf.train.Example(features=tf.train.Features(feature=feat))
         if use_tfds_direct:

@@ -88,6 +88,7 @@ def _build_dataset_docs(meta: Dict) -> Tuple[str, str]:
     rgb_topics = meta.get("rgb_topics", [])
     depth_topics = meta.get("depth_topics", [])
     marks = meta.get("marks_by_step") or []
+    joint_names = meta.get("joint_names", [])
 
     desc_lines = [
         f"{dataset_name} episode converted from bag: {bag_path}",
@@ -104,6 +105,10 @@ def _build_dataset_docs(meta: Dict) -> Tuple[str, str]:
     if marks:
         desc_lines.append(f"Sidecar marks: {len(marks)} segment(s) mapped to subtask_language_instruction.")
     desc_lines.append("Global instruction stored per step in observation/natural_language_instruction.")
+
+    # Add joint names info to description
+    if joint_names:
+        desc_lines.append(f"Joint order ({len(joint_names)} joints): {', '.join(joint_names)}")
 
     shard_list = meta.get("shards", [])
     shard_preview = ", ".join(shard_list[:2]) + (" ..." if len(shard_list) > 2 else "")
@@ -130,6 +135,7 @@ def _build_dataset_docs(meta: Dict) -> Tuple[str, str]:
         "- camera_intrinsics_json / camera_extrinsics_json: per-camera parameters (URDF or TF fallback).",
         "- camera_info: ROS CameraInfo snapshot for each camera slot.",
         "- sidecar_json & marks_by_step: language annotations and timeline segments.",
+        "- joint_names_json: ordered list of 28 joint names for joint_position/velocity/torque arrays.",
         f"- shards: {shard_preview if shard_preview else '(not recorded)'}",
     ]
 

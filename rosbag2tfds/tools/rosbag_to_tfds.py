@@ -727,6 +727,12 @@ def _episode_from_bag(
                 camera_link_hints=camera_link_hints or {},
             )
 
+    # Print joint names for verification
+    print(f"\n📋 Joint Names ({len(joint_names)} joints):")
+    for i, name in enumerate(joint_names):
+        print(f"   [{i:2d}] {name}")
+    print()
+
     fk_calc = None
     if args.urdf:
         urdf_path = Path(args.urdf)
