@@ -544,6 +544,32 @@ def _auto_detect_tcp_frames(tf_buffer) -> Tuple[str, str]:
     return left, right
 
 
+def ensure_quaternion_continuity(q_current: np.ndarray, q_prev: np.ndarray) -> np.ndarray:
+    """
+    Ensure quaternion continuity by keeping quaternions in the same hemisphere.
+
+    Since q and -q represent the same rotation, we flip the sign if the dot product
+    with the previous quaternion is negative to avoid discontinuities.
+
+    Args:
+        q_current: Current quaternion [x, y, z, w]
+        q_prev: Previous quaternion [x, y, z, w]
+
+    Returns:
+        Quaternion with consistent sign relative to q_prev
+    """
+    if q_prev is None:
+        return q_current
+
+    # Compute dot product
+    dot = np.dot(q_current, q_prev)
+
+    # If dot product is negative, flip the sign
+    if dot < 0:
+        return -q_current
+    return q_current
+
+
 def _strip_png_padding(data: bytes) -> Tuple[bytes, int]:
     sig = b"\x89PNG\r\n\x1a\n"
     if not data:
@@ -831,11 +857,21 @@ def _episode_from_bag(
             "stream_type": spec.stream_kind,
         }
 
+    # Track previous quaternions for continuity (avoid sign flipping)
+    prev_tcp_quat_left: Optional[np.ndarray] = None
+    prev_tcp_quat_right: Optional[np.ndarray] = None
+
     for new_idx, step_idx in enumerate(valid_indices):
         ts_ns = int(ts_main[step_idx])
         joint_position = _row(sdr["q"], idx_joint_state, step_idx, 28)
 
         tcp_pos_left, tcp_quat_left, tcp_pos_right, tcp_quat_right = _tcp_from_tf(ts_ns, joint_position)
+
+        # Ensure quaternion continuity (keep in same hemisphere as previous)
+        tcp_quat_left = ensure_quaternion_continuity(tcp_quat_left, prev_tcp_quat_left)
+        tcp_quat_right = ensure_quaternion_continuity(tcp_quat_right, prev_tcp_quat_right)
+        prev_tcp_quat_left = tcp_quat_left.copy()
+        prev_tcp_quat_right = tcp_quat_right.copy()
 
         # Calculate world_vector as next_tcp - current_tcp (customer requirement)
         # Check if there's a next step
@@ -846,7 +882,11 @@ def _episode_from_bag(
             next_ts_ns = int(ts_main[next_step_idx])
             next_joint_position = _row(sdr["q"], idx_joint_state, next_step_idx, 28)
             next_tcp_pos_left, next_tcp_quat_left, next_tcp_pos_right, next_tcp_quat_right = _tcp_from_tf(next_ts_ns, next_joint_position)
-            
+
+            # Ensure next quaternions are also continuous with current
+            next_tcp_quat_left = ensure_quaternion_continuity(next_tcp_quat_left, tcp_quat_left)
+            next_tcp_quat_right = ensure_quaternion_continuity(next_tcp_quat_right, tcp_quat_right)
+
             # world_vector = next_tcp - current_tcp
             world_vector_left = (next_tcp_pos_left - tcp_pos_left).astype(np.float32)
             world_vector_right = (next_tcp_pos_right - tcp_pos_right).astype(np.float32)
@@ -1163,8 +1203,8 @@ def build_arg_parser():
     ap.add_argument("--eef", default="auto")
     ap.add_argument("--urdf", default=None)
     ap.add_argument("--base_frame", default="base_link")
-    ap.add_argument("--tcp_frame_left", default="zarm_l7_end_effector")
-    ap.add_argument("--tcp_frame_right", default="zarm_r7_end_effector")
+    ap.add_argument("--tcp_frame_left", default="zarm_l7_link")
+    ap.add_argument("--tcp_frame_right", default="zarm_r7_link")
     ap.add_argument("--tf_topic", default="/tf")
     ap.add_argument("--tf_static_topic", default="/tf_static")
     ap.add_argument("--camera_link_hints", default=None, help="JSON dict mapping camera name to link for URDF extrinsics")

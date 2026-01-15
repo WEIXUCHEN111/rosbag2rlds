@@ -100,7 +100,13 @@ if [ -n "${data_id:-}" ] && [ -n "${kuavoAuth:-}" ]; then
         (.marks // []) |
         map(.enSkillDetail // "") |
         map(select(. != "")) |
-        join(", ")
+        if length == 0 then ""
+        elif length == 1 then .[0]
+        elif length == 2 then "First \(.[0]), and then \(.[1])"
+        elif length == 3 then "First \(.[0]), then \(.[1]), finally \(.[2])"
+        elif length == 4 then "First \(.[0]), then \(.[1]), next \(.[2]), finally \(.[3])"
+        else "First \(.[0]), " + (.[1:-1] | map("then \(.)") | join(", ")) + ", finally \(.[-1])"
+        end
       ),
       eefType: (.eefType // ""),
       marks: (

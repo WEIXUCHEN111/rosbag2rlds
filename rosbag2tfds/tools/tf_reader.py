@@ -251,7 +251,7 @@ class TFBuffer:
             if not forward:
                 T = self._invert_matrix(T)
 
-            T_total = T @ T_total
+            T_total = T_total @ T
 
         # Extract position and quaternion
         pos = T_total[:3, 3]

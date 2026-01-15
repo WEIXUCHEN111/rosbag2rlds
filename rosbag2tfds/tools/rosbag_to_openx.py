@@ -138,6 +138,32 @@ def compute_rotation_delta(quat_current: np.ndarray, quat_previous: np.ndarray) 
             return np.zeros(3, dtype=np.float32)
 
 
+def ensure_quaternion_continuity(q_current: np.ndarray, q_prev: Optional[np.ndarray]) -> np.ndarray:
+    """
+    Ensure quaternion continuity by keeping quaternions in the same hemisphere.
+
+    Since q and -q represent the same rotation, we flip the sign if the dot product
+    with the previous quaternion is negative to avoid discontinuities.
+
+    Args:
+        q_current: Current quaternion [x, y, z, w]
+        q_prev: Previous quaternion [x, y, z, w], or None for first frame
+
+    Returns:
+        Quaternion with consistent sign relative to q_prev
+    """
+    if q_prev is None:
+        return q_current
+
+    # Compute dot product
+    dot = np.dot(q_current, q_prev)
+
+    # If dot product is negative, flip the sign
+    if dot < 0:
+        return -q_current
+    return q_current
+
+
 @dataclass
 class CameraStreamSpec:
     topic: str
@@ -738,7 +764,11 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
     final_camera_extrinsics = camera_extrinsics
     # Track if we've successfully extracted extrinsics (to avoid trying every step)
     final_camera_extrinsics_extracted = False
-    
+
+    # Track previous quaternions for continuity (avoid sign flipping)
+    prev_tcp_quat_left: Optional[np.ndarray] = None
+    prev_tcp_quat_right: Optional[np.ndarray] = None
+
     total_steps = 0
     for new_idx, step_idx in enumerate(valid_indices):
         ts_ns = int(ts_main[step_idx])
@@ -877,7 +907,13 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
             except Exception as e:
                 print(f"Warning: Failed to compute TCP pose at step {step_idx}: {e}")
         # Priority 3: If both fail, use zeros (already set above)
-        
+
+        # Ensure quaternion continuity (keep in same hemisphere as previous)
+        tcp_quat_left = ensure_quaternion_continuity(tcp_quat_left, prev_tcp_quat_left)
+        tcp_quat_right = ensure_quaternion_continuity(tcp_quat_right, prev_tcp_quat_right)
+        prev_tcp_quat_left = tcp_quat_left.copy()
+        prev_tcp_quat_right = tcp_quat_right.copy()
+
         # Add TCP pose to observation
         feat["observation/state/tcp_position_left"] = legacy_writer._float_list(list(tcp_pos_left))
         feat["observation/state/tcp_position_right"] = legacy_writer._float_list(list(tcp_pos_right))
@@ -980,6 +1016,10 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
                         next_tcp_pos_right, next_tcp_quat_right = next_fk_right
                 except Exception:
                     pass
+
+            # Ensure next quaternions are continuous with current
+            next_tcp_quat_left = ensure_quaternion_continuity(next_tcp_quat_left, tcp_quat_left)
+            next_tcp_quat_right = ensure_quaternion_continuity(next_tcp_quat_right, tcp_quat_right)
 
             # world_vector = next_tcp - current_tcp
             world_vector_left = (next_tcp_pos_left - tcp_pos_left).astype(np.float32)

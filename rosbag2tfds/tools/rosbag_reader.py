@@ -13,15 +13,18 @@ except ImportError:
 
 
 def _extract_timestamp(msg, t) -> int:
-    """Extract timestamp from message or use bag timestamp.
-    
-    Always uses bag message time to ensure alignment with TF data.
-    Camera header.stamp may be from a different clock source and cause misalignment
-    with TF timestamps (which use bag message time).
+    """Extract timestamp from message header.stamp, fallback to bag timestamp.
+
+    Uses header.stamp (message timestamp) for more accurate sensor timing.
+    Falls back to bag write time if header.stamp is not available.
     """
-    # Always use bag time to ensure alignment with TF data
-    # This fixes timestamp misalignment issues where camera header.stamp differs
-    # from bag time by significant amounts (e.g., 27+ minutes)
+    # Prefer header.stamp for accurate sensor timing
+    if hasattr(msg, "header") and hasattr(msg.header, "stamp"):
+        try:
+            return int(msg.header.stamp.secs) * 1_000_000_000 + int(msg.header.stamp.nsecs)
+        except Exception:
+            pass
+    # Fallback to bag write time
     return int(t.to_nsec())
 
 
@@ -158,9 +161,12 @@ def read_all_topics(
                     sensors_data_raw["ts"].append(ts_ns)
             
             # Leju claw command
+            # kuavo_msgs/lejuClawCommand has nested structure: msg.data.position
             elif topic_str == adapted_topics["leju_claw_cmd"]:
-                p = list(getattr(msg, "position", []))
-                v = list(getattr(msg, "velocity", [])) if hasattr(msg, "velocity") else []
+                # Try nested structure first (kuavo_msgs), then flat structure
+                data_obj = getattr(msg, "data", msg)
+                p = list(getattr(data_obj, "position", []))
+                v = list(getattr(data_obj, "velocity", [])) if hasattr(data_obj, "velocity") else []
                 if len(p) == 0:
                     p = [0.0, 0.0]
                 elif len(p) == 1:
@@ -172,12 +178,15 @@ def read_all_topics(
                 leju_claw_cmd["pos"].append(p[:2])
                 leju_claw_cmd["vel"].append(v[:2])
                 leju_claw_cmd["ts"].append(ts_ns)
-            
+
             # Leju claw state
+            # kuavo_msgs/lejuClawState has nested structure: msg.data.position
             elif topic_str == adapted_topics["leju_claw_state"]:
-                p = list(getattr(msg, "position", []))
-                v = list(getattr(msg, "velocity", []))
-                e = list(getattr(msg, "effort", [])) if hasattr(msg, "effort") else []
+                # Try nested structure first (kuavo_msgs), then flat structure
+                data_obj = getattr(msg, "data", msg)
+                p = list(getattr(data_obj, "position", []))
+                v = list(getattr(data_obj, "velocity", []))
+                e = list(getattr(data_obj, "effort", [])) if hasattr(data_obj, "effort") else []
                 if len(p) == 0:
                     p = [0.0, 0.0]
                 elif len(p) == 1:
