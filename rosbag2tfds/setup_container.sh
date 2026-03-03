@@ -128,7 +128,9 @@ if [[ -n "$PIP_MIRROR" ]]; then
 else
   echo "  使用官方 PyPI 源"
 fi
-python3 -m pip install --no-cache-dir --default-timeout=600 $PIP_MIRROR \
+
+# 尝试使用镜像源安装，失败则回退到官方源
+if ! python3 -m pip install --no-cache-dir --default-timeout=600 $PIP_MIRROR \
   tensorflow==2.13.* \
   tensorflow-datasets>=4.9.0 \
   "apache-beam[gcp]==2.54.0" \
@@ -140,7 +142,30 @@ python3 -m pip install --no-cache-dir --default-timeout=600 $PIP_MIRROR \
   matplotlib \
   "protobuf<4.22" \
   pyarrow \
-  pydot
+  pydot; then
+  echo "  ⚠ 镜像源安装失败，回退到官方 PyPI 源..."
+  # 临时禁用 pip.conf 中的镜像源配置
+  if [[ -f /root/.pip/pip.conf ]]; then
+    mv /root/.pip/pip.conf /root/.pip/pip.conf.bak
+  fi
+  python3 -m pip install --no-cache-dir --default-timeout=600 \
+    tensorflow==2.13.* \
+    tensorflow-datasets>=4.9.0 \
+    "apache-beam[gcp]==2.54.0" \
+    "dm-reverb[tensorflow]" \
+    rlds \
+    opencv-python \
+    pillow \
+    tqdm \
+    matplotlib \
+    "protobuf<4.22" \
+    pyarrow \
+    pydot
+  # 恢复 pip.conf
+  if [[ -f /root/.pip/pip.conf.bak ]]; then
+    mv /root/.pip/pip.conf.bak /root/.pip/pip.conf
+  fi
+fi
 
 if [[ -f "${REPO_ROOT}/delivery-dataset-demo/requirements.txt" ]]; then
   python3 -m pip install --no-cache-dir $PIP_MIRROR -r "${REPO_ROOT}/delivery-dataset-demo/requirements.txt"

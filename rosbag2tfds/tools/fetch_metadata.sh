@@ -78,7 +78,7 @@ if [ -n "${data_id:-}" ] && [ -n "${kuavoAuth:-}" ]; then
   echo "正在从 Kuavo API 获取 metadata..."
   set +e
   METADATA_RAW=$(curl -sS -L -H "kuavo-auth: bearer $kuavoAuth" \
-    "http://gym.lejurobot.com/api/kuavo-task/data/detail-with-mark?id=$data_id" 2>/dev/null)
+    "https://gym.lejurobot.com/api/kuavo-task/data/detail-with-mark?id=$data_id" 2>/dev/null)
   set -e
   
   if echo "$METADATA_RAW" | jq -e '.data' >/dev/null 2>&1; then
@@ -98,14 +98,22 @@ if [ -n "${data_id:-}" ] && [ -n "${kuavoAuth:-}" ]; then
       taskName: (.taskName // ""),
       globalInstruction: (
         (.marks // []) |
-        map(.enSkillDetail // "") |
+        map(.enDesc // "") |
         map(select(. != "")) |
+        map(if . == "" then "" else (.[0:1] | ascii_downcase) + .[1:] end) |
         if length == 0 then ""
         elif length == 1 then .[0]
         elif length == 2 then "First \(.[0]), and then \(.[1])"
         elif length == 3 then "First \(.[0]), then \(.[1]), finally \(.[2])"
         elif length == 4 then "First \(.[0]), then \(.[1]), next \(.[2]), finally \(.[3])"
         else "First \(.[0]), " + (.[1:-1] | map("then \(.)") | join(", ")) + ", finally \(.[-1])"
+        end
+      ),
+      taskRemark: (.taskRemark // ""),
+      globalInstructionVariants: (
+        (.taskRemark // "") |
+        if . == "" then []
+        else split(";") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))
         end
       ),
       eefType: (.eefType // ""),
@@ -118,6 +126,7 @@ if [ -n "${data_id:-}" ] && [ -n "${kuavoAuth:-}" ]; then
           skillDetail: (.skillDetail // ""),
           startPosition: ((.startPosition|tostring) // ""),
           markType: (.markType // ""),
+          enDesc: (.enDesc // ""),
           endPosition: ((.endPosition|tostring) // ""),
           skillAtomic: (.skillAtomic // ""),
           enSkillDetail: (.enSkillDetail // "")

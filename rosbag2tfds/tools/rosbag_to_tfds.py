@@ -502,6 +502,89 @@ def _row(arr: Optional[np.ndarray], idx: Optional[np.ndarray], step_idx: int, di
     return row[:dim]
 
 
+def _get_vr_tcp_pose(
+    vr_eef: Dict,
+    idx_vr_eef: Optional[np.ndarray],
+    step_idx: int,
+    prev_vr_quat_left: Optional[np.ndarray] = None,
+    prev_vr_quat_right: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Get VR TCP pose as 14-dim array with quaternion continuity.
+
+    Returns:
+        Tuple of (result[14], left_quat[4], right_quat[4]) for tracking previous quaternions.
+        When data is invalid, returns zeros but preserves the previous quaternion tracking.
+    """
+    result = np.zeros(14, dtype=np.float32)
+    # When data is invalid, preserve the previous tracking quaternions (don't reset)
+    default_left = prev_vr_quat_left if prev_vr_quat_left is not None else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+    default_right = prev_vr_quat_right if prev_vr_quat_right is not None else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+
+    if idx_vr_eef is None or len(vr_eef.get("left_pos", [])) == 0:
+        return result, default_left, default_right
+    if step_idx >= len(idx_vr_eef):
+        return result, default_left, default_right
+    j = int(idx_vr_eef[step_idx])
+    if j < 0 or j >= len(vr_eef["left_pos"]):
+        return result, default_left, default_right
+
+    result[0:3] = vr_eef["left_pos"][j]
+    left_quat = np.array(vr_eef["left_quat"][j], dtype=np.float32)
+    result[7:10] = vr_eef["right_pos"][j]
+    right_quat = np.array(vr_eef["right_quat"][j], dtype=np.float32)
+
+    # Ensure quaternion continuity (same as TCP handling)
+    left_quat = ensure_quaternion_continuity(left_quat, prev_vr_quat_left)
+    right_quat = ensure_quaternion_continuity(right_quat, prev_vr_quat_right)
+
+    result[3:7] = left_quat
+    result[10:14] = right_quat
+
+    return result, left_quat, right_quat
+
+
+def _get_vr_input_pose(
+    vr_input: Dict,
+    idx_vr_input: Optional[np.ndarray],
+    step_idx: int,
+    prev_input_quat_left: Optional[np.ndarray] = None,
+    prev_input_quat_right: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Get VR input pose as 14-dim array with quaternion continuity.
+
+    Returns:
+        Tuple of (result[14], left_quat[4], right_quat[4]) for tracking previous quaternions.
+        When data is invalid, returns zeros but preserves the previous quaternion tracking.
+    """
+    result = np.zeros(14, dtype=np.float32)
+    # When data is invalid, preserve the previous tracking quaternions (don't reset)
+    default_left = prev_input_quat_left if prev_input_quat_left is not None else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+    default_right = prev_input_quat_right if prev_input_quat_right is not None else np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+
+    if idx_vr_input is None or len(vr_input.get("data", [])) == 0:
+        return result, default_left, default_right
+    if step_idx >= len(idx_vr_input):
+        return result, default_left, default_right
+    j = int(idx_vr_input[step_idx])
+    if j < 0 or j >= len(vr_input["data"]):
+        return result, default_left, default_right
+
+    data = np.array(vr_input["data"][j], dtype=np.float32)
+    result[:] = data
+
+    left_quat = data[3:7].copy()
+    right_quat = data[10:14].copy()
+
+    # Ensure quaternion continuity (same as TCP handling)
+    left_quat = ensure_quaternion_continuity(left_quat, prev_input_quat_left)
+    right_quat = ensure_quaternion_continuity(right_quat, prev_input_quat_right)
+
+    result[3:7] = left_quat
+    result[10:14] = right_quat
+
+    return result, left_quat, right_quat
+
+
 def _adapt_camera_streams(
     all_data: Dict,
     specs: List[CameraStreamSpec],
@@ -656,6 +739,10 @@ def _episode_from_bag(
     dx_pos, dx_ts = all_data["dexhand_cmd"]
     ds_pos, ds_vel, ds_eff, ds_ts = all_data["dexhand_state"]
 
+    # VR TCP data (quaternion continuity handled per-frame in the loop, like TCP)
+    vr_eef = all_data["vr_eef_pose"]
+    vr_input = all_data["vr_input_pos"]
+
     cam_info_map = {}
     for topic in _parse_topics(args.camera_info_topics):
         info = all_data["camera_info"].get(topic)
@@ -665,6 +752,11 @@ def _episode_from_bag(
     marks = marks_to_step_ranges(sidecar, n_steps)
     step_instructions_full = _build_step_instructions(marks, n_steps)
     global_instruction = sidecar.get("globalInstruction", "NULL")
+    global_instruction_variants = sidecar.get("globalInstructionVariants", [])
+    # Extract individual variants (up to 3)
+    global_instruction_1 = global_instruction_variants[0] if len(global_instruction_variants) > 0 else ""
+    global_instruction_2 = global_instruction_variants[1] if len(global_instruction_variants) > 1 else ""
+    global_instruction_3 = global_instruction_variants[2] if len(global_instruction_variants) > 2 else ""
     clip_window = clip_window_cover_all_marks(sidecar, n_steps) if args.clip_to_marks else None
     if clip_window:
         valid_indices = list(range(clip_window[0], clip_window[1] + 1))
@@ -685,6 +777,10 @@ def _episode_from_bag(
         src_ts_dict["dexhand_cmd"] = dx_ts
     if len(ds_ts) > 0:
         src_ts_dict["dexhand_state"] = ds_ts
+    if len(vr_eef["ts"]) > 0:
+        src_ts_dict["vr_eef_pose"] = vr_eef["ts"]
+    if len(vr_input["ts"]) > 0:
+        src_ts_dict["vr_input_pos"] = vr_input["ts"]
     batch_alignments = build_alignments_batch(src_ts_dict, ts_main, dst_topic=main_spec.topic)
     idx_joint_action = batch_alignments.get(args.joint_cmd_topic)
     idx_joint_state = batch_alignments.get(args.sensors_data_raw_topic)
@@ -692,6 +788,8 @@ def _episode_from_bag(
     idx_ls = batch_alignments.get("leju_claw_state")
     idx_dx = batch_alignments.get("dexhand_cmd")
     idx_ds = batch_alignments.get("dexhand_state")
+    idx_vr_eef = batch_alignments.get("vr_eef_pose") if len(vr_eef["ts"]) else None
+    idx_vr_input = batch_alignments.get("vr_input_pos") if len(vr_input["ts"]) else None
 
     eef_type = args.eef
     if eef_type == "auto":
@@ -860,6 +958,11 @@ def _episode_from_bag(
     # Track previous quaternions for continuity (avoid sign flipping)
     prev_tcp_quat_left: Optional[np.ndarray] = None
     prev_tcp_quat_right: Optional[np.ndarray] = None
+    # VR quaternion continuity tracking (same approach as TCP)
+    prev_vr_quat_left: Optional[np.ndarray] = None
+    prev_vr_quat_right: Optional[np.ndarray] = None
+    prev_vr_input_quat_left: Optional[np.ndarray] = None
+    prev_vr_input_quat_right: Optional[np.ndarray] = None
 
     for new_idx, step_idx in enumerate(valid_indices):
         ts_ns = int(ts_main[step_idx])
@@ -872,6 +975,15 @@ def _episode_from_bag(
         tcp_quat_right = ensure_quaternion_continuity(tcp_quat_right, prev_tcp_quat_right)
         prev_tcp_quat_left = tcp_quat_left.copy()
         prev_tcp_quat_right = tcp_quat_right.copy()
+
+        # VR TCP pose with quaternion continuity (same approach as TCP)
+        vr_tcp_pose, prev_vr_quat_left, prev_vr_quat_right = _get_vr_tcp_pose(
+            vr_eef, idx_vr_eef, step_idx, prev_vr_quat_left, prev_vr_quat_right
+        )
+        # VR input pose with quaternion continuity
+        vr_input_pose, prev_vr_input_quat_left, prev_vr_input_quat_right = _get_vr_input_pose(
+            vr_input, idx_vr_input, step_idx, prev_vr_input_quat_left, prev_vr_input_quat_right
+        )
 
         # Calculate world_vector as next_tcp - current_tcp (customer requirement)
         # Check if there's a next step
@@ -923,8 +1035,10 @@ def _episode_from_bag(
         
         # Get camera extrinsics dynamically from TF if available (each step)
         # Priority: 1) TF (dynamic), 2) URDF (static fallback)
+        # Note: Camera extrinsics TF lookup is independent of TCP frame detection (use_tf)
+        # We only need tf_buffer to be available and have transforms
         camera_extrinsics_current = None
-        if use_tf and camera_link_hints:
+        if tf_buffer and len(tf_timestamps) > 0 and camera_link_hints:
             camera_extrinsics_from_tf = {}
             for camera_name, camera_frame in camera_link_hints.items():
                 try:
@@ -972,9 +1086,13 @@ def _episode_from_bag(
                 "tcp_position_right": tcp_pos_right.astype(np.float32),
                 "tcp_orientation_left": tcp_quat_left.astype(np.float32),
                 "tcp_orientation_right": tcp_quat_right.astype(np.float32),
+                "vr_tcp_pose": vr_tcp_pose,
             },
             "timestamp": ts_ns,
             "natural_language_instruction": global_instruction,
+            "natural_language_instruction_1": global_instruction_1,
+            "natural_language_instruction_2": global_instruction_2,
+            "natural_language_instruction_3": global_instruction_3,
             "subtask_language_instruction": step_instruction_for_loop[new_idx] if new_idx < len(step_instruction_for_loop) else "",
             "camera_extrinsics_json": camera_extrinsics_json_str,
         }
@@ -988,6 +1106,7 @@ def _episode_from_bag(
                 "joint_torque": _row(jc["tau"], idx_joint_action, step_idx, 28),
                 "eef_position": action_eef_position,
                 "eef_velocity": action_eef_velocity,
+                "vr_tcp_input_pose": vr_input_pose,
             },
             "world_vector": world_vector,
             "rotation_delta": rotation_delta,
@@ -1224,11 +1343,19 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     start_time = time.time()
     args = build_arg_parser().parse_args(argv)
-    if isinstance(args.camera_link_hints, str):
+    # Parse camera_link_hints: supports both JSON and comma-separated formats
+    # This is done here to avoid duplicate parsing in process_all
+    if isinstance(args.camera_link_hints, str) and args.camera_link_hints:
         try:
             args.camera_link_hints = json.loads(args.camera_link_hints)
         except Exception:
-            args.camera_link_hints = {}
+            # Fallback to comma-separated format: head:camera,left:l_hand_camera
+            hints = {}
+            for item in args.camera_link_hints.split(","):
+                if ":" in item:
+                    camera, link = item.split(":", 1)
+                    hints[camera.strip()] = link.strip()
+            args.camera_link_hints = hints if hints else None
     try:
         process_all(args)
         elapsed = time.time() - start_time

@@ -108,6 +108,8 @@ CAMERA_INFO_TOPICS="${camera_info_topics:-/cam_h/color/camera_info,/cam_l/color/
 ARGS+=("--camera_info_topics" "$CAMERA_INFO_TOPICS")
 
 # camera_link_hints (支持 JSON 或逗号分隔格式)
+# 默认使用 /tf_static 中的相机 frame 名称 (会自动链接 TF 变换链)
+# 例如: base_link → zhead_1_link → zhead_2_link → camera
 CAMERA_LINK_HINTS="${camera_link_hints:-head:camera,left:l_hand_camera,right:r_hand_camera}"
 ARGS+=("--camera_link_hints" "$CAMERA_LINK_HINTS")
 

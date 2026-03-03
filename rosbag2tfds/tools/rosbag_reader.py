@@ -55,6 +55,8 @@ def read_all_topics(
     leju_claw_state_topic: str = "/leju_claw_state",
     dexhand_cmd_topic: str = "/control_robot_hand_position",
     dexhand_state_topic: str = "/dexhand/state",
+    vr_eef_pose_topic: str = "/ik_fk_result/eef_pose",
+    vr_input_pos_topic: str = "/ik_fk_result/input_pos",
 ) -> Dict:
     """
     Read all required topics from rosbag in a single pass.
@@ -94,6 +96,8 @@ def read_all_topics(
         "leju_claw_state": _adapt_topic_name(leju_claw_state_topic, available_topics),
         "dexhand_cmd": _adapt_topic_name(dexhand_cmd_topic, available_topics),
         "dexhand_state": _adapt_topic_name(dexhand_state_topic, available_topics),
+        "vr_eef_pose": _adapt_topic_name(vr_eef_pose_topic, available_topics),
+        "vr_input_pos": _adapt_topic_name(vr_input_pos_topic, available_topics),
     }
     
     for topic in adapted_topics.values():
@@ -117,7 +121,13 @@ def read_all_topics(
     
     dexhand_cmd = {"pos": [], "ts": []}
     dexhand_state = {"pos": [], "vel": [], "eff": [], "ts": []}
-    
+
+    # VR TCP data: eef_pose (observation) and input_pos (action)
+    # eef_pose: left_pose (pos_xyz[3] + quat_xyzw[4]) + right_pose (pos_xyz[3] + quat_xyzw[4]) = 14 floats
+    # input_pos: Float32MultiArray with 14 floats (left[7] + right[7])
+    vr_eef_pose = {"left_pos": [], "left_quat": [], "right_pos": [], "right_quat": [], "ts": []}
+    vr_input_pos = {"data": [], "ts": []}
+
     camera_info: Dict[str, Optional[dict]] = {topic: None for topic in camera_info_topics}
     
     # Single pass through bag
@@ -225,7 +235,44 @@ def read_all_topics(
                 dexhand_state["vel"].append(v)
                 dexhand_state["eff"].append(e)
                 dexhand_state["ts"].append(ts_ns)
-            
+
+            # VR eef_pose (kuavo_msgs/twoArmHandPose)
+            # Contains left_pose and right_pose, each with pos_xyz[3] and quat_xyzw[4]
+            elif topic_str == adapted_topics["vr_eef_pose"]:
+                left_pose = getattr(msg, "left_pose", None)
+                right_pose = getattr(msg, "right_pose", None)
+                if left_pose is not None:
+                    lp = list(getattr(left_pose, "pos_xyz", [0.0, 0.0, 0.0]))
+                    lq = list(getattr(left_pose, "quat_xyzw", [0.0, 0.0, 0.0, 1.0]))
+                else:
+                    lp = [0.0, 0.0, 0.0]
+                    lq = [0.0, 0.0, 0.0, 1.0]
+                if right_pose is not None:
+                    rp = list(getattr(right_pose, "pos_xyz", [0.0, 0.0, 0.0]))
+                    rq = list(getattr(right_pose, "quat_xyzw", [0.0, 0.0, 0.0, 1.0]))
+                else:
+                    rp = [0.0, 0.0, 0.0]
+                    rq = [0.0, 0.0, 0.0, 1.0]
+                # Pad/truncate to exact sizes
+                lp = (lp + [0.0] * 3)[:3]
+                lq = (lq + [0.0, 0.0, 0.0, 1.0])[:4]
+                rp = (rp + [0.0] * 3)[:3]
+                rq = (rq + [0.0, 0.0, 0.0, 1.0])[:4]
+                vr_eef_pose["left_pos"].append(lp)
+                vr_eef_pose["left_quat"].append(lq)
+                vr_eef_pose["right_pos"].append(rp)
+                vr_eef_pose["right_quat"].append(rq)
+                vr_eef_pose["ts"].append(ts_ns)
+
+            # VR input_pos (std_msgs/Float32MultiArray)
+            # Contains 14 floats: left[7] (pos[3] + quat[4]) + right[7] (pos[3] + quat[4])
+            elif topic_str == adapted_topics["vr_input_pos"]:
+                data = list(getattr(msg, "data", []))
+                # Pad to 14 floats if needed
+                data = (data + [0.0] * 14)[:14]
+                vr_input_pos["data"].append(data)
+                vr_input_pos["ts"].append(ts_ns)
+
             # Camera info (only first message)
             elif topic_str in camera_info and camera_info[topic_str] is None:
                 try:
@@ -279,6 +326,19 @@ def read_all_topics(
             np.array(dexhand_state["eff"], np.float32),
             np.array(dexhand_state["ts"], np.int64),
         ),
+        # VR TCP pose (observation): left_pos[3], left_quat[4], right_pos[3], right_quat[4]
+        "vr_eef_pose": {
+            "left_pos": np.array(vr_eef_pose["left_pos"], np.float32) if vr_eef_pose["left_pos"] else np.zeros((0, 3), np.float32),
+            "left_quat": np.array(vr_eef_pose["left_quat"], np.float32) if vr_eef_pose["left_quat"] else np.zeros((0, 4), np.float32),
+            "right_pos": np.array(vr_eef_pose["right_pos"], np.float32) if vr_eef_pose["right_pos"] else np.zeros((0, 3), np.float32),
+            "right_quat": np.array(vr_eef_pose["right_quat"], np.float32) if vr_eef_pose["right_quat"] else np.zeros((0, 4), np.float32),
+            "ts": np.array(vr_eef_pose["ts"], np.int64),
+        },
+        # VR input pos (action): 14 floats (left[7] + right[7])
+        "vr_input_pos": {
+            "data": np.array(vr_input_pos["data"], np.float32) if vr_input_pos["data"] else np.zeros((0, 14), np.float32),
+            "ts": np.array(vr_input_pos["ts"], np.int64),
+        },
         "camera_info": camera_info,
     }
     

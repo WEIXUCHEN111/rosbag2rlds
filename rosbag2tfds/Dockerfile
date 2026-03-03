@@ -7,12 +7,12 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_BREAK_SYSTEM_PACKAGES=1 \
     TZ=Etc/UTC
 
-# 配置 pip 使用国内镜像源
-RUN mkdir -p /root/.pip && \
-    echo '[global]' > /root/.pip/pip.conf && \
-    echo 'index-url = https://pypi.tuna.tsinghua.edu.cn/simple' >> /root/.pip/pip.conf && \
-    echo 'trusted-host = pypi.tuna.tsinghua.edu.cn' >> /root/.pip/pip.conf && \
-    echo 'timeout = 120' >> /root/.pip/pip.conf
+# 配置 pip 使用国内镜像源（临时禁用，使用官方源）
+# RUN mkdir -p /root/.pip && \
+#     echo '[global]' > /root/.pip/pip.conf && \
+#     echo 'index-url = https://pypi.tuna.tsinghua.edu.cn/simple' >> /root/.pip/pip.conf && \
+#     echo 'trusted-host = pypi.tuna.tsinghua.edu.cn' >> /root/.pip/pip.conf && \
+#     echo 'timeout = 120' >> /root/.pip/pip.conf
 
 # 复制仓库，以便在构建阶段运行 env_setup/setup_container.sh
 WORKDIR /work

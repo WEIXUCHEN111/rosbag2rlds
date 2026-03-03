@@ -40,7 +40,7 @@ def marks_to_step_ranges(sidecar: Dict, num_steps: int) -> List[Dict]:
                 "step_end": i1,
                 "skill": mark.get("skillAtomic") or mark.get("type") or "",
                 "detail_zh": mark.get("skillDetail") or mark.get("detailZh") or "",
-                "detail_en": mark.get("enSkillDetail") or mark.get("detailEn") or "",
+                "detail_en": mark.get("enDesc") or mark.get("enSkillDetail") or mark.get("detailEn") or "",
                 "duration_s": mark.get("duration"),
                 "raw": mark,
             }

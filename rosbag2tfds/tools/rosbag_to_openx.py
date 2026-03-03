@@ -629,7 +629,11 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
         ls_pos, ls_vel, ls_eff, ls_ts = all_data["leju_claw_state"]
         dx_pos, dx_ts = all_data["dexhand_cmd"]
         ds_pos, ds_vel, ds_eff, ds_ts = all_data["dexhand_state"]
-        
+
+        # VR TCP data (quaternion continuity handled per-frame in the loop, like TCP)
+        vr_eef = all_data["vr_eef_pose"]
+        vr_input = all_data["vr_input_pos"]
+
         # Convert camera_info format
         cam_info_map = {}
         for topic in _parse_topics(args.camera_info_topics):
@@ -643,6 +647,11 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
     global_instruction = (sidecar or {}).get("globalInstruction")
     if global_instruction is None:
         global_instruction = "NULL"
+    global_instruction_variants = (sidecar or {}).get("globalInstructionVariants", [])
+    # Extract individual variants (up to 3)
+    global_instruction_1 = global_instruction_variants[0] if len(global_instruction_variants) > 0 else ""
+    global_instruction_2 = global_instruction_variants[1] if len(global_instruction_variants) > 1 else ""
+    global_instruction_3 = global_instruction_variants[2] if len(global_instruction_variants) > 2 else ""
 
     clip_window = None
     if args.clip_to_marks:
@@ -710,15 +719,21 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
         src_ts_dict["dexhand_cmd"] = dx_ts
     if len(ds_ts) > 0:
         src_ts_dict["dexhand_state"] = ds_ts
-    
+    if len(vr_eef["ts"]) > 0:
+        src_ts_dict["vr_eef_pose"] = vr_eef["ts"]
+    if len(vr_input["ts"]) > 0:
+        src_ts_dict["vr_input_pos"] = vr_input["ts"]
+
     batch_alignments = build_alignments_batch(src_ts_dict, ts_main, dst_topic=main_topic)
-    
+
     idx_joint_action = batch_alignments.get(args.joint_cmd_topic) if len(jc["ts"]) else None
     idx_joint_state = batch_alignments.get(args.sensors_data_raw_topic) if len(sdr["ts"]) else None
     idx_lc = batch_alignments.get("leju_claw_cmd") if len(lc_ts) else None
     idx_ls = batch_alignments.get("leju_claw_state") if len(ls_ts) else None
     idx_dx = batch_alignments.get("dexhand_cmd") if len(dx_ts) else None
     idx_ds = batch_alignments.get("dexhand_state") if len(ds_ts) else None
+    idx_vr_eef = batch_alignments.get("vr_eef_pose") if len(vr_eef["ts"]) else None
+    idx_vr_input = batch_alignments.get("vr_input_pos") if len(vr_input["ts"]) else None
 
     eef_type = args.eef
     if eef_type == "auto":
@@ -756,6 +771,9 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
     episode_id_str = legacy_writer._str(episode_id)
     bag_path_str = legacy_writer._str(str(bag_path))
     global_instruction_str = legacy_writer._str(global_instruction)
+    global_instruction_1_str = legacy_writer._str(global_instruction_1)
+    global_instruction_2_str = legacy_writer._str(global_instruction_2)
+    global_instruction_3_str = legacy_writer._str(global_instruction_3)
     camera_intrinsics_json_str = legacy_writer._str(camera_intrinsics_json)
     # Initialize camera_extrinsics_json_str from URDF (will be updated from TF if available in first frame)
     camera_extrinsics_json_str = legacy_writer._str(camera_extrinsics_json)
@@ -768,6 +786,11 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
     # Track previous quaternions for continuity (avoid sign flipping)
     prev_tcp_quat_left: Optional[np.ndarray] = None
     prev_tcp_quat_right: Optional[np.ndarray] = None
+    # VR quaternion continuity tracking (same approach as TCP)
+    prev_vr_quat_left: Optional[np.ndarray] = None
+    prev_vr_quat_right: Optional[np.ndarray] = None
+    prev_vr_input_quat_left: Optional[np.ndarray] = None
+    prev_vr_input_quat_right: Optional[np.ndarray] = None
 
     total_steps = 0
     for new_idx, step_idx in enumerate(valid_indices):
@@ -790,8 +813,10 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
         
         # Get camera extrinsics dynamically from TF if available (each step)
         # Priority: 1) TF (dynamic), 2) URDF (static fallback)
+        # Note: Camera extrinsics TF lookup is independent of TCP frame detection (use_tf)
+        # We only need tf_buffer to be available and have transforms
         camera_extrinsics_current = None
-        if use_tf:
+        if tf_buffer and len(tf_timestamps) > 0:
             # Extract camera frame names from camera_link_hints
             camera_link_hints = _parse_camera_link_hints(args.camera_link_hints)
             camera_extrinsics_from_tf = {}
@@ -836,6 +861,10 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
         feat["observation/camera_extrinsics_json"] = camera_extrinsics_json_str
         # Natural language instruction (episode-level, same for all steps, stored in each step's observation)
         feat["observation/natural_language_instruction"] = global_instruction_str
+        # Natural language instruction variants (episode-level, individual string fields)
+        feat["observation/natural_language_instruction_1"] = global_instruction_1_str
+        feat["observation/natural_language_instruction_2"] = global_instruction_2_str
+        feat["observation/natural_language_instruction_3"] = global_instruction_3_str
         # Subtask language instruction (step-level, dynamic)
         step_lang = step_instruction_for_loop[new_idx] if new_idx < len(step_instruction_for_loop) else ""
         feat["observation/subtask_language_instruction"] = legacy_writer._str(step_lang)
@@ -919,6 +948,39 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
         feat["observation/state/tcp_position_right"] = legacy_writer._float_list(list(tcp_pos_right))
         feat["observation/state/tcp_orientation_left"] = legacy_writer._float_list(list(tcp_quat_left))
         feat["observation/state/tcp_orientation_right"] = legacy_writer._float_list(list(tcp_quat_right))
+
+        # VR TCP pose (observation): 14 floats (left_pos[3] + left_quat[4] + right_pos[3] + right_quat[4])
+        # Apply quaternion continuity per-frame (same as TCP)
+        vr_tcp_pose_data = np.zeros(14, dtype=np.float32)
+        if idx_vr_eef is not None and len(vr_eef["left_pos"]) > 0:
+            j = int(idx_vr_eef[step_idx]) if step_idx < len(idx_vr_eef) else -1
+            if 0 <= j < len(vr_eef["left_pos"]):
+                vr_tcp_pose_data[0:3] = vr_eef["left_pos"][j]
+                vr_left_quat = np.array(vr_eef["left_quat"][j], dtype=np.float32)
+                vr_tcp_pose_data[7:10] = vr_eef["right_pos"][j]
+                vr_right_quat = np.array(vr_eef["right_quat"][j], dtype=np.float32)
+                # Ensure quaternion continuity
+                vr_left_quat = ensure_quaternion_continuity(vr_left_quat, prev_vr_quat_left)
+                vr_right_quat = ensure_quaternion_continuity(vr_right_quat, prev_vr_quat_right)
+                prev_vr_quat_left = vr_left_quat.copy()
+                prev_vr_quat_right = vr_right_quat.copy()
+                vr_tcp_pose_data[3:7] = vr_left_quat
+                vr_tcp_pose_data[10:14] = vr_right_quat
+        feat["observation/state/vr_tcp_pose"] = legacy_writer._float_list(vr_tcp_pose_data.tolist())
+
+        # VR TCP input pose (action): 14 floats (left[7] + right[7])
+        # Apply quaternion continuity per-frame
+        vr_tcp_input_pose_data = _row(vr_input["data"], idx_vr_input, step_idx, 14)
+        if np.any(vr_tcp_input_pose_data != 0):
+            vr_input_left_quat = vr_tcp_input_pose_data[3:7].copy()
+            vr_input_right_quat = vr_tcp_input_pose_data[10:14].copy()
+            vr_input_left_quat = ensure_quaternion_continuity(vr_input_left_quat, prev_vr_input_quat_left)
+            vr_input_right_quat = ensure_quaternion_continuity(vr_input_right_quat, prev_vr_input_quat_right)
+            prev_vr_input_quat_left = vr_input_left_quat.copy()
+            prev_vr_input_quat_right = vr_input_right_quat.copy()
+            vr_tcp_input_pose_data[3:7] = vr_input_left_quat
+            vr_tcp_input_pose_data[10:14] = vr_input_right_quat
+        feat["action/agent/vr_tcp_input_pose"] = legacy_writer._float_list(vr_tcp_input_pose_data.tolist())
 
         # Actions from joint_cmd (optimized)
         feat["action/agent/joint_position"] = legacy_writer._float_list(_row(jc["q"], idx_joint_action, step_idx, 28).tolist())
@@ -1106,6 +1168,9 @@ def convert_bag(args: argparse.Namespace, bag_path: Path, *, tfds_writer=None, g
         "sidecar_meta": sidecar or None,
         "marks_by_step": marks,
         "global_language_instruction": global_instruction,
+        "global_language_instruction_1": global_instruction_1,
+        "global_language_instruction_2": global_instruction_2,
+        "global_language_instruction_3": global_instruction_3,
         "camera_info": cam_info_map,
         "camera_extrinsics": final_camera_extrinsics or None,
         "joint_names": urdf_meta.get("joint_names"),
@@ -1164,8 +1229,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--sensors_data_raw_topic", default="/sensors_data_raw")
     ap.add_argument("--sidecar", help="Optional explicit sidecar JSON path.")
     ap.add_argument("--urdf", help="URDF file for camera extrinsics / joint names. Will also search in /cos/files/ if not found.")
-    ap.add_argument("--camera_link_hints", default="head:camera_head_optical_link,left:camera_left_optical_link,right:camera_right_optical_link",
-                    help="Comma-separated camera:link mappings for URDF extrinsics.")
+    ap.add_argument("--camera_link_hints", default="head:camera,left:l_hand_camera,right:r_hand_camera",
+                    help="Comma-separated camera:link mappings for TF/URDF extrinsics. Uses /tf_static frame names.")
     ap.add_argument("--eef", choices=["auto", "leju_claw", "dexhand"], default="auto")
     ap.add_argument("--clip_to_marks", action="store_true", help="Clip episode range based on sidecar marks.")
     # TF-related arguments (can be set via environment variables)

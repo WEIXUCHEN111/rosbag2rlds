@@ -532,6 +532,14 @@ class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
                         "Computed using Forward Kinematics from joint positions via Drake library. "
                         "Format: ROS standard quaternion [x, y, z, w]."
                 ),
+                "vr_tcp_pose": tfds.features.Tensor(
+                    shape=(14,), dtype=tf.float32,
+                    doc="VR end-effector pose from /ik_fk_result/eef_pose topic. "
+                        "Format: 14 floats = left_pos[3] + left_quat[4] + right_pos[3] + right_quat[4]. "
+                        "Position in meters, quaternion in [x, y, z, w] format. "
+                        "Source: kuavo_msgs/twoArmHandPose message. "
+                        "Used for VR-based imitation learning."
+                ),
             }),
             "timestamp": tfds.features.Tensor(
                 shape=(), dtype=tf.int64,
@@ -547,9 +555,24 @@ class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
                     "Used by Open-X models (RT-1, RT-1-X) for training and inference. "
                     "Example: 'pick and place packages', 'deliver items to storage area'."
             ),
+            "natural_language_instruction_1": tfds.features.Text(
+                doc="First alternative natural language instruction variant for data augmentation. "
+                    "Source: sidecar JSON 'globalInstructionVariants[0]' (from taskRemark, split by ';'). "
+                    "Empty string if not provided."
+            ),
+            "natural_language_instruction_2": tfds.features.Text(
+                doc="Second alternative natural language instruction variant for data augmentation. "
+                    "Source: sidecar JSON 'globalInstructionVariants[1]' (from taskRemark, split by ';'). "
+                    "Empty string if not provided."
+            ),
+            "natural_language_instruction_3": tfds.features.Text(
+                doc="Third alternative natural language instruction variant for data augmentation. "
+                    "Source: sidecar JSON 'globalInstructionVariants[2]' (from taskRemark, split by ';'). "
+                    "Empty string if not provided."
+            ),
             "subtask_language_instruction": tfds.features.Text(
                 doc="Step-level language instruction describing the current sub-task. "
-                    "Source: sidecar JSON marks (skillDetail/enSkillDetail fields). "
+                    "Source: sidecar JSON marks (enDesc/enSkillDetail fields). "
                     "Dynamically changes per step based on the active mark. "
                     "Example: 'pick package from conveyor belt', 'place package on storage machine'. "
                     "Empty string if no mark is active for the step. "
@@ -589,6 +612,14 @@ class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
                     shape=(12,), dtype=tf.float32,
                     doc=f"End-effector velocity command. {eef_action_desc} "
                         f"Units: rad/s for joint velocities."
+                ),
+                "vr_tcp_input_pose": tfds.features.Tensor(
+                    shape=(14,), dtype=tf.float32,
+                    doc="VR input pose from /ik_fk_result/input_pos topic. "
+                        "Format: 14 floats = left[7] (pos[3] + quat[4]) + right[7] (pos[3] + quat[4]). "
+                        "Position in meters, quaternion in [x, y, z, w] format. "
+                        "Source: std_msgs/Float32MultiArray message. "
+                        "Used for VR-based imitation learning."
                 ),
             }),
             # Open-X format actions (for RT-1/RT-1-X training)
@@ -840,9 +871,13 @@ class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
                 "tcp_position_right": self._parse_tensor(feat, "observation/state/tcp_position_right", 3),
                 "tcp_orientation_left": self._parse_tensor(feat, "observation/state/tcp_orientation_left", 4),
                 "tcp_orientation_right": self._parse_tensor(feat, "observation/state/tcp_orientation_right", 4),
+                "vr_tcp_pose": self._parse_tensor(feat, "observation/state/vr_tcp_pose", 14),
             },
             "timestamp": _get_int("timestamp"),
             "natural_language_instruction": _get_str("observation/natural_language_instruction"),
+            "natural_language_instruction_1": _get_str("observation/natural_language_instruction_1"),
+            "natural_language_instruction_2": _get_str("observation/natural_language_instruction_2"),
+            "natural_language_instruction_3": _get_str("observation/natural_language_instruction_3"),
             "subtask_language_instruction": _get_str("observation/subtask_language_instruction"),
             "camera_extrinsics_json": _get_str("observation/camera_extrinsics_json"),
         }
@@ -856,6 +891,7 @@ class DeliveryOpenx(tfds.core.GeneratorBasedBuilder):
                 "joint_torque": self._parse_tensor(feat, "action/agent/joint_torque", 28),
                 "eef_position": self._parse_tensor(feat, "action/agent/eef_position", 12),
                 "eef_velocity": self._parse_tensor(feat, "action/agent/eef_velocity", 12),
+                "vr_tcp_input_pose": self._parse_tensor(feat, "action/agent/vr_tcp_input_pose", 14),
             },
             # Open-X format actions
             "world_vector": self._parse_tensor(feat, "action/world_vector", 3),
